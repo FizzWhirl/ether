@@ -34,7 +34,9 @@ func TestFirstPlaySegmentsWaitForTheIntroDB(t *testing.T) {
 			answer := sync.OnceFunc(func() { close(played) })
 			defer answer()
 			automaticSubtitleBrokerFlow(t, "jellyfin", automaticSubtitleFixture{mounted: func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, _ func() (int32, int32)) {
-				a.markers = markers.New(markers.Options{DB: a.db, Enabled: true, BaseURL: introDB.URL})
+				// The server's own client gives a question up after two seconds, and asks anew
+				// with the next one. The answer is held back here until Play has come.
+				a.markers = markers.New(markers.Options{DB: a.db, Enabled: true, BaseURL: introDB.URL, HTTPClient: introDB.Client()})
 				defer a.markers.Close()
 				c := newMountedClient(ctx, t, a, viewer, "jellyfin", product)
 				id := ids.RatingKeyGUID(item)
