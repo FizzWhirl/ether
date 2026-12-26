@@ -2610,7 +2610,12 @@ func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.Hub
 			noted = notes.NoteLayoutRows(ctx, placed)
 		}
 		placed = slices.DeleteFunc(placed, func(id string) bool {
-			version, err := source.LayoutRowInputRevision(noted, user, id)
+			version, err := id, error(nil)
+			if !strings.HasPrefix(id, seasonalTemplateRef) {
+				// Ether's own list of a holiday is stored under another name, and only once
+				// readOwnerRow has asked for it. How it is made is Ether's own, too.
+				version, err = source.LayoutRowInputRevision(noted, user, id)
+			}
 			if err != nil {
 				page.unread = page.unread || !errors.Is(err, core.ErrNotFound)
 				return true
@@ -2643,7 +2648,7 @@ func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.Hub
 		default:
 			// A library's dedupe pass can reuse a Home result, but cannot
 			// start fetching a holiday collection on Home's behalf.
-			placed = placed[:len(placed)-1]
+			placed = slices.DeleteFunc(placed, func(id string) bool { return id == pl.seasonalOnly })
 			if len(placed) == 0 {
 				e.mu.Unlock()
 				return page, true
