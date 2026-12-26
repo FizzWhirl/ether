@@ -121,6 +121,11 @@ func TestConnectionsReadAChangedSchemaInTurn(t *testing.T) {
 		}
 		return fresh, len(pool.idle)
 	}
+	// While they were in use others were begun ahead. One that is finished after the change
+	// has read it by itself, beside those that are counted here.
+	for opening(gate) != 0 {
+		runtime.Gosched()
+	}
 	change(1)
 	for fresh, _ := count(); fresh < schemaFreshIdle || gate.schemaFreshening.Load(); fresh, _ = count() {
 		runtime.Gosched()
