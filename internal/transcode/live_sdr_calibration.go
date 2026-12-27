@@ -249,10 +249,6 @@ func (c *vaapiSpeedCache) prepareLiveSDRForIdentity(ctx context.Context, identit
 			m.log.Warn("1080p SDR broadcast calibration route failed", "err", measureErr)
 		}
 		if result.incomplete {
-			if m.opts.hardwareCachePath != "" {
-				waitCalibrationRetry(ctx)
-				continue
-			}
 			return vaapiSpeedResult{}, false
 		}
 		scale := 0

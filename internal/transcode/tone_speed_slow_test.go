@@ -88,6 +88,15 @@ func TestASlowToneMeasurementLeavesTheServerAlone(t *testing.T) {
 			t.Errorf("measured %d times after a film asked once, want twice", n)
 		}
 	})
+	run("the one for Live TV", func(t *testing.T, s *server) {
+		tv, off := context.WithCancel(t.Context())
+		defer off()
+		go s.cache.prepareLiveSDRForIdentity(tv, liveSDRStoreIdentity{build: "ffmpeg", key: "gpu"})
+		pass(t, s, time.Hour)
+		if n := s.samples.get(); n != 1 {
+			t.Errorf("measured %d times while nobody watches, want once", n)
+		}
+	})
 	run("the usual one", func(t *testing.T, s *server) {
 		s.cache.wantUsual()
 		pass(t, s, time.Hour)

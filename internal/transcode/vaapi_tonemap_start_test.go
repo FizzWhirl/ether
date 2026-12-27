@@ -337,6 +337,8 @@ func TestToneSpeedSurvivesARestart(t *testing.T) {
 	}
 }
 
+// A measurement that ran out of its time leaves the speed unknown, and the next start of
+// Live TV asks again.
 func TestLiveSDRCalibrationManagedRetriesTimeout(t *testing.T) {
 	db := store.OpenTest(t)
 	dir := t.TempDir()
@@ -363,6 +365,9 @@ func TestLiveSDRCalibrationManagedRetriesTimeout(t *testing.T) {
 		defer st.vaapiSpeed.close()
 		m.state.Store(st)
 		identity := liveSDRStoreIdentity{build: "ffmpeg", key: "gpu"}
+		if got, ok := st.vaapiSpeed.prepareLiveSDRForIdentity(t.Context(), identity); ok || samples != 1 {
+			t.Fatalf("a timeout was taken for a speed or tried again at once: samples=%d result=%+v", samples, got)
+		}
 		got, ok := st.vaapiSpeed.prepareLiveSDRForIdentity(t.Context(), identity)
 		if !ok || samples != 2 || got.incomplete || got.cpu <= 0 {
 			t.Fatalf("incomplete 1080p measurement was not retried: samples=%d result=%+v", samples, got)
