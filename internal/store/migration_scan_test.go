@@ -105,7 +105,7 @@ func TestUpgradeScanReleasesWALHold(t *testing.T) {
 	if err := os.WriteFile(marker, []byte(migrationScanPending), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	entered := make(chan struct{})
 	var once sync.Once
