@@ -1,13 +1,18 @@
 package overlays
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -121,6 +126,63 @@ func TestPostersPlusImportRoute(t *testing.T) {
 	var out postersPlusImport
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Design.RatingLayout != RatingLayoutMinimalist {
 		t.Fatalf("decode %v: %+v", err, out)
+	}
+}
+
+// A black or metal plate shows nothing of the art, so a design may hold one and no
+// part that takes a colour from the art. In 0.4.2 such a poster ended the server.
+func TestPostersPlusPlatesWithoutArtColourAreDrawn(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	title := &core.Title{Key: core.MovieKey(42), Type: core.TypeMovie, Title: "Arrival", Year: 2026, Genres: []string{"Drama"}, Released: now.Add(-48 * time.Hour), PosterPath: "/image.png"}
+	poster := makeTestPosterJPEG(t, 500, 750, color.RGBA{90, 60, 40, 255})
+	const plain = "vignette_poster_color=false&vignette_poster_color_bottom=false&vignette_poster_color_top=false&sash_poster_color=false"
+	for name, link := range map[string]string{
+		"gold bar":     "rating_display_mode=4&bar_style=gold&sash_mode=hidden",
+		"silver bar":   "rating_display_mode=4&bar_style=silver&sash_mode=hidden",
+		"black bar":    "rating_display_mode=4&bar_style=pure_black&sash_mode=hidden",
+		"gold notch":   "rating_display_mode=0&sash_mode=notch&sash_badge_style=gold",
+		"silver notch": "rating_display_mode=0&sash_mode=notch&sash_badge_style=silver",
+		"black notch":  "rating_display_mode=0&sash_mode=notch&sash_badge_style=black",
+	} {
+		for _, once := range []string{"", "shade"} { // the glass of a plate that was frosted before stays in the design
+			got, err := readPostersPlusDesign(strings.NewReader(plain + "&" + link))
+			if err != nil {
+				t.Fatal(name, err)
+			}
+			layers := got.Design.Layers
+			if layers.usesArtColor() {
+				t.Fatalf("%s: the design takes a colour from the art, so this proves nothing", name)
+			}
+			glass := &Glass{Tone: once, Opacity: .8}
+			switch {
+			case layers.Notch != nil && once != "":
+				layers.Notch.Glass = glass
+			case layers.Notch == nil && once != "":
+				layers.Info.Plate.Glass = glass
+			}
+			s := New(store.OpenTest(t), Options{
+				Now:    func() time.Time { return now },
+				Images: &studioFakeImages{poster: poster},
+				Variants: func(context.Context, *core.Title, string) (Artwork, error) {
+					return Artwork{Posters: []Variant{{Path: "/textless.jpg"}}}, nil // a printed title gets no plate
+				},
+				Facts: func(context.Context, *core.User, *core.Title) Facts {
+					return Facts{LastChance: now.Add(48 * time.Hour)}
+				},
+			})
+			defer s.Close()
+			cfg := normalizeSettings(ApplyOverride(Settings{Enabled: true}, got.Design))
+			preview := context.WithValue(t.Context(), previewSettingsKey{}, cfg)
+			if _, _, err := s.Poster(context.WithValue(preview, canvasPreviewKey{}, &canvasPreview{}), nil, title, "en"); err != nil {
+				t.Errorf("%s %s: previewed: %v", name, once, err)
+			}
+			if err := s.SaveSettings(t.Context(), cfg); err != nil {
+				t.Fatal(name, err)
+			}
+			if out, _, err := s.Poster(t.Context(), nil, title, "en"); err != nil || len(out) == 0 {
+				t.Errorf("%s %s: drawn: %v", name, once, err)
+			}
+		}
 	}
 }
 

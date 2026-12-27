@@ -52,6 +52,9 @@ func (p *Plate) trim() (color.NRGBA, bool) {
 
 // glassFill returns the plate's colour at x across [0,1] and its label ink.
 func (p *Plate) glassFill(art *artColors) (func(float64) rgbf, color.NRGBA) {
+	if p.Style != "frosted" || art == nil { // a black or metal plate shows nothing of the art
+		return func(float64) rgbf { return rgbf{} }, inkDark
+	}
 	if p.Glass != nil && p.Glass.Tone == "shade" {
 		l, r := art.shades(art.foot, 1)
 		c := l.mix(r, .5)
