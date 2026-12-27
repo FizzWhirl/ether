@@ -238,8 +238,10 @@ func TestOpenReleasesMarkerWhenGrantResultIsLost(t *testing.T) {
 	if remaining := waitingOpenerPID(t, ctx, gate); remaining != 0 {
 		t.Fatalf("backend %d returned to the pool with its marker", remaining)
 	}
-	took, err := tryPostgresIndexBuild(ctx, probe, func(*sql.Conn) error { return nil })
-	if err != nil || !took {
+	// Another package's test can build in this database. Its lock is asked for last, once
+	// the session was free and no open waited for it.
+	took, refused, err := tryPostgresIndexBuildFrom(ctx, probe, func(*sql.Conn) error { return nil })
+	if err != nil || !took && refused != buildElsewhere {
 		t.Fatalf("the next builder did not take the session (%v, %v)", took, err)
 	}
 }
