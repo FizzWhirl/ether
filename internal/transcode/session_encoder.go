@@ -1729,9 +1729,6 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 			}
 			switch {
 			case errors.Is(err, errHardwareCoolingDown):
-				if s.m.recordHardwareFailure(spec.Accel) {
-					go s.m.notifyChange()
-				}
 				if spec.hardwareReservation != nil {
 					hardwareRecovery = true
 				} else {

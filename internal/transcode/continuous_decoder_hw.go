@@ -359,10 +359,19 @@ var errLiveHardware = errors.New("transcode: live hardware decoder or video filt
 const liveProcessFault = "The graphics hardware could not resize or process this video"
 
 // cardFault reports a failure that others would meet with the card as well.
-// A card that is short of memory is. The fault must have been told.
+// A card that is lost or short of memory is. One that refuses this source can
+// still read the others. The fault must have been told.
 func (d *continuousDecoder) cardFault() bool {
-	return d.faultReason != "" && (d.faultReason != liveProcessFault || d.decodeDeviceFault.Load() ||
-		strings.Contains(strings.ToLower(d.faultLine), "cannot allocate memory"))
+	switch {
+	case d.faultReason == "":
+		return false
+	case d.decodeDeviceFault.Load():
+		return true
+	case sourceDecodeRefused(d.faultLine):
+		return strings.Contains(strings.ToLower(d.said()), "cannot allocate memory")
+	default:
+		return d.faultReason != liveProcessFault || strings.Contains(strings.ToLower(d.faultLine), "cannot allocate memory")
+	}
 }
 
 // Stderr is read by FFmpeg's process waiter. Signal without waiting for any

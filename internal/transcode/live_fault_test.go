@@ -2,10 +2,14 @@ package transcode
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"maps"
+	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,9 +40,12 @@ func TestLiveHardwareFaultTellsWhatFFmpegSaid(t *testing.T) {
 		stderr, said string
 		failed       bool // the card, for everybody
 	}{
-		"this picture": {"    service_name    : Channel Five Error\n[in#0] Opening 'http://tv.example/live/user/secret/5.ts' failed once\nImpossible to convert between the formats supported by the filter 'Parsed_scale_cuda_0' and the filter 'auto_scale_0'\n[vf#0:0] Error reinitializing filters!", "Parsed_scale_cuda_0", false},
-		"no memory":    {"[vf#0:0] Error while filtering: Cannot allocate memory", "Cannot allocate memory", true},
-		"the card":     {"[h264] Device setup failed for decoder on input stream #0:0: Cannot allocate memory", "Cannot allocate memory", true},
+		"this picture":           {"    service_name    : Channel Five Error\n[in#0] Opening 'http://tv.example/live/user/secret/5.ts' failed once\nImpossible to convert between the formats supported by the filter 'Parsed_scale_cuda_0' and the filter 'auto_scale_0'\n[vf#0:0] Error reinitializing filters!", "Parsed_scale_cuda_0", false},
+		"no memory":              {"[vf#0:0] Error while filtering: Cannot allocate memory", "Cannot allocate memory", true},
+		"this source":            {"[h264 @ 0x1] Failed setup for format vaapi: hwaccel initialisation returned error.\nImpossible to convert between the formats supported by the filter 'graph 0 input from stream 0:0' and the filter 'auto_scale_0'", "Failed setup for format vaapi", false},
+		"this source, no memory": {"[AVHWFramesContext @ 0x1] Cannot allocate memory\n[h264 @ 0x1] Failed setup for format vaapi: hwaccel initialisation returned error.", "Failed setup for format vaapi", true},
+		"this source, card lost": {"[AVHWDeviceContext @ 0x1] Device creation failed: -5.\n[h264 @ 0x1] Failed setup for format vaapi: hwaccel initialisation returned error.", "Failed setup for format vaapi", true},
+		"the card":               {"[h264] Device setup failed for decoder on input stream #0:0: Cannot allocate memory", "Cannot allocate memory", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fr := newFakeRunner()
@@ -74,6 +81,98 @@ func TestLiveHardwareFaultTellsWhatFFmpegSaid(t *testing.T) {
 				t.Errorf("the card counts as failed: %t", failed)
 			}
 		})
+	}
+}
+
+// refusingRunner is a card that can't read a channel: ffmpeg says so and ends. The card's
+// rest that follows can begin after a converter was given the card and before it starts.
+type refusingRunner struct {
+	*fakeRunner
+	restBegins *atomic.Bool
+}
+
+type endedProc struct {
+	*blockedProc
+	err error
+}
+
+func (p endedProc) Err() error { return p.err }
+
+func (r refusingRunner) Start(cmd Command) (Process, error) {
+	if argValue(cmd.Args, "-c:v") == "h264_nvenc" && r.restBegins.CompareAndSwap(true, false) {
+		return nil, errHardwareCoolingDown
+	}
+	p, err := r.fakeRunner.Start(cmd)
+	reader, ok := p.(*blockedProc)
+	if err != nil || !ok || !slices.Contains(cmd.Args, "-hwaccel") {
+		return p, err
+	}
+	_, _ = io.WriteString(cmd.Stderr, "[h264 @ 0x1] Failed setup for format cuda: hwaccel initialisation returned error.\n")
+	reader.Stop()
+	return endedProc{reader, errors.New("exit status 218")}, nil
+}
+
+// A channel that the card refuses to read takes the card from nobody. Its reader ends with
+// an error, so the card rests for some seconds, and the channel's own encoder runs into
+// that rest. The rest must not become minutes: the next film is on the card.
+func TestARefusedChannelLeavesTheCardToTheNextFilm(t *testing.T) {
+	fr := newFakeRunner()
+	m := newTestManager(t, fr, config.Transcode{HWAccel: "auto"}, WithBuffering(time.Hour, 0, 0))
+	st, filters := cudaState(m), maps.Clone(m.hardware().feat.filters)
+	maps.Copy(filters, st.feat.filters)
+	st.feat.filters = filters
+	m.state.Store(st)
+	guarded, ok := m.runner.(hardwareRunner)
+	if !ok {
+		t.Fatal("nothing watches the card")
+	}
+	var restBegins atomic.Bool
+	guarded.Runner = refusingRunner{fr, &restBegins}
+	m.runner = guarded
+	play := func(name string, live bool) (encoder string) {
+		t.Helper()
+		req := transcodeRequest(t, name)
+		if req.LiveInput = live; live {
+			req.Info.Duration = 0
+		}
+		if code := get(t, startSession(t, m, req), 0).Code; code != http.StatusOK {
+			t.Fatalf("%s: %d", name, code)
+		}
+		if until, failed := m.hardwareFailedUntil(st.hw); failed {
+			t.Errorf("%s: nobody has the card until %v", name, until)
+		}
+		return argValue(fr.lastStart(), "-c:v")
+	}
+	for _, turn := range []string{"first", "second"} {
+		dec, err := m.StartDecoder(t.Context(), cudaChannel())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the card's rest", func() bool { return guarded.gate.coolingDown(st.hw) })
+		ctx, cancel := context.WithCancel(t.Context())
+		read := make(chan struct{})
+		go func() { defer close(read); _, _ = dec.Next(ctx) }()
+		waitFor(t, "the reader on the processor", func() bool { return !slices.Contains(fr.lastStart(), "-hwaccel") })
+		cancel()
+		<-read
+		if err := dec.Close(); err != nil {
+			t.Error(err)
+		}
+		play("a film while the card rests, "+turn, false)
+
+		guarded.gate.mu.Lock()
+		for _, device := range guarded.gate.devices {
+			device.until = time.Time{}
+		}
+		guarded.gate.mu.Unlock()
+		restBegins.Store(true)
+		play("the channel's own encoder, "+turn, true)
+		if restBegins.Load() {
+			t.Fatal("the channel's encoder never asked for the card")
+		}
+		if encoder := play("the next film, "+turn, false); encoder != "h264_nvenc" {
+			t.Errorf("the next film, %s, is made by %s", turn, encoder)
+		}
 	}
 }
 
