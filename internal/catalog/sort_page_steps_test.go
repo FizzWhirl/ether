@@ -152,6 +152,7 @@ func TestPagesGoOnWhereTheOneBeforeEnded(t *testing.T) {
 		if store.DialectOf(c.db) != store.SQLite {
 			t.Skip("SQLite's work")
 		}
+		c.FreezeCacheMinute() // A minute that ends in between has every title of the later orders read again.
 		store.CaptureStatementArgs(true)
 		defer store.CaptureStatementArgs(false)
 		eachPageOrder(t.Context(), func(ctx context.Context, name string, q core.BrowseQuery) {
