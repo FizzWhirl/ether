@@ -9,9 +9,11 @@
 //
 // A configured outbound source proxy resolves its own destinations. For
 // those requests the guard rejects local hostnames and non-public address
-// literals before forwarding the hostname. The proxy is responsible for
-// restricting the addresses it can reach after resolution. Ambient proxies
-// and caller-supplied proxy selectors retain the IP-pinned behavior.
+// literals before forwarding the hostname. An address the owner entered is
+// looked up first and stays direct when it is in their own network. The
+// proxy is responsible for restricting the addresses it can reach after
+// resolution. Ambient proxies and caller-supplied proxy selectors retain
+// the IP-pinned behavior.
 //
 // Route selection and validation apply on each redirect hop. A failed proxy
 // request is never retried directly.
@@ -979,19 +981,35 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p.selector != nil {
 		proxyURL, category, proxyErr = egress.SelectGuardedProxy(req, p.selector)
 	}
-	// An explicit LAN grant preserves the direct route for local names.
 	directShare, _ := ctx.Value(privateHTTPDirectKey{}).(bool)
-	directShare = directShare && req.URL.Scheme == "http" && privateIPLiteral(req.URL.Hostname())
-	if category != egress.CapDirect && reqTrusted && !hasMediaURLPolicy(ctx) &&
-		(isLocalDNSName(strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")) || directShare) {
+	if category != egress.CapDirect && reqTrusted && !hasMediaURLPolicy(ctx) && directShare &&
+		req.URL.Scheme == "http" && privateIPLiteral(req.URL.Hostname()) {
 		proxyURL, category, proxyErr = nil, egress.CapDirect, nil
+	}
+	byName := ctx.Value(blockLinkLocalKey{}) != true && (!p.guard.RequireProxyDNSOrigin || hasProxyDNSOrigin(req))
+	var ips []netip.Addr
+	if category != egress.CapDirect && reqTrusted && !hasMediaURLPolicy(ctx) {
+		// The owner entered this address. It may be in their own network,
+		// which the proxy cannot reach, so its answer decides the route.
+		found, final, err := p.guard.lookupOwnerAddress(ctx, req.URL.Hostname(), allowLoopback, byName)
+		var refused *BlockedAddressError
+		switch public := publicOnly(found); {
+		case err != nil && (final || errors.As(err, &refused) || ctx.Err() != nil):
+			return nil, err
+		case err != nil:
+			// No answer here: the proxy may know the name.
+		case len(public) == 0:
+			ips = found
+			proxyURL, category, proxyErr = nil, egress.CapDirect, nil
+		case final:
+			// A public answer never leaves past the proxy.
+			ips, byName = public, false
+		}
 	}
 	if category != egress.CapDirect && proxyErr != nil {
 		return nil, proxyErr
 	}
-	if proxyURL != nil && category != egress.CapDirect &&
-		ctx.Value(blockLinkLocalKey{}) != true &&
-		(!p.guard.RequireProxyDNSOrigin || hasProxyDNSOrigin(req)) {
+	if proxyURL != nil && category != egress.CapDirect && byName {
 		if err := supportedProxy(proxyURL); err != nil {
 			return nil, err
 		}
@@ -1000,9 +1018,11 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// Direct connections and generic proxies keep address validation and
 	// pinning. Configured LAN origins stay direct when this check permits them.
-	ips, err := p.guard.resolveValidatedIPs(ctx, req.URL.Hostname(), p.trusted, allowLoopback)
-	if err != nil {
-		return nil, err
+	var err error
+	if ips == nil {
+		if ips, err = p.guard.resolveValidatedIPs(ctx, req.URL.Hostname(), p.trusted, allowLoopback); err != nil {
+			return nil, err
+		}
 	}
 	ip := ips[0]
 	if !IsPublicIP(ip) {
