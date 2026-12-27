@@ -598,8 +598,15 @@ func TestServerStoppedWhileTheSearchFileIsMade(t *testing.T) {
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if open := openFilesIn(t, dir); len(open) != 0 {
-			t.Errorf("still open: %v", open)
+		// A read that was broken off gives its connection back a moment after Close.
+		for from := time.Now(); ; time.Sleep(time.Millisecond) {
+			open := openFilesIn(t, dir)
+			if len(open) == 0 {
+				break
+			}
+			if time.Since(from) > time.Minute {
+				t.Fatalf("still open: %v", open)
+			}
 		}
 		// Windows moves no file that is open.
 		for _, name := range []string{"ether.db", "search.db"} {
