@@ -99,9 +99,54 @@ func TestLiveSlowHardwareDecoderRemembersInputWithUnknownScan(t *testing.T) {
 
 func TestLiveFramePTSUsesExactTicks(t *testing.T) {
 	const log = "[Parsed_showinfo_4 @ 0x1] n:  10 pts: 2500001 pts_time:100000"
-	got, ok := liveFramePTS(log, 1, 25)
-	if want := 100000*time.Second + 40*time.Millisecond; !ok || got != want {
-		t.Fatalf("source timestamp = %v (%v), want %v", got, ok, want)
+	got := liveLogStamps(log)
+	if want := 100000*time.Second + 40*time.Millisecond; len(got) != 1 || got[0].sound || got[0].at(1, 25) != want {
+		t.Fatalf("source timestamp = %v, want %v", got, want)
+	}
+}
+
+// The lines are ffmpeg 9.1's own: its picture and sound filters wrote at once.
+func TestEveryStampInTheLogIsRead(t *testing.T) {
+	const picture = "n: 212 pts:    212 pts_time:8.48    duration:      1 duration_time:0.04    fmt:yuv420p cl:unspecified sar:1/1 s:128x72 i:P iskey:1 type:I "
+	const sound = "n:358 pts:398995 pts_time:8.312396 fmt:s16 channels:2 chlayout:"
+	const older = "n:1 pts:1024 pts_time:0.0213333 pos:-1 fmt:s16 channels:2 chlayout:"
+	for name, tc := range map[string]struct {
+		line string
+		want []logStamp
+	}{
+		"a picture":                      {"[Parsed_showinfo_1 @ 0x1] " + picture, []logStamp{{212, false}}},
+		"a sound block":                  {"[Parsed_ashowinfo_2 @ 0x2] " + sound + "stereo rate:48000 nb_samples:1114 checksum:625EBFA4 plane_checksums: [ 625EBFA4 ]", []logStamp{{398995, true}}},
+		"a picture inside a sound block": {"[Parsed_ashowinfo_2 @ 0x2] " + sound + "stereo rate:48000 nb_samples:1114 checksum:625EBFA4 plane_checksums: [ 625EBFA4 " + picture, []logStamp{{398995, true}, {212, false}}},
+		"a picture right behind":         {"[Parsed_ashowinfo_2 @ 0x2] " + sound + picture + "stereo rate:48000", []logStamp{{398995, true}, {212, false}}},
+		"sound inside a picture":         {"[Parsed_showinfo_1 @ 0x1] " + picture + sound + "stereo rate:48000", []logStamp{{212, false}, {398995, true}}},
+		"a picture inside a warning":     {"[h264 @ 0x3] concealing " + picture, []logStamp{{212, false}}},
+		"a picture without a time":       {"[Parsed_showinfo_1 @ 0x1] n:   3 pts:  NOPTS pts_time:NOPTS   duration:      0 fmt:yuv420p", []logStamp{{-1, false}}},
+		"an older ffmpeg's picture":      {"[Parsed_showinfo_1 @ 0x1] n:   3 pts:      3 pts_time:0.12 pos:  4711 fmt:yuv420p sar:1/1", []logStamp{{3, false}}},
+		"an older ffmpeg's sound":        {"[Parsed_ashowinfo_2 @ 0x2] " + older + "stereo rate:48000 nb_samples:1024 checksum:625EBFA4 plane_checksums: [ 625EBFA4 ]", []logStamp{{1024, true}}},
+		"a picture inside that":          {"[Parsed_ashowinfo_2 @ 0x2] " + older + "n:   3 pts:      3 pts_time:0.12    pos:     4711 fmt:yuv420p sar:1/1 s:128x72 stereo rate:48000", []logStamp{{1024, true}, {3, false}}},
+		"that inside a picture":          {"[Parsed_showinfo_1 @ 0x1] n:   3 pts:      3 pts_time:0.12    pos:       -1 fmt:yuv420p sar:1/1 " + older + "stereo", []logStamp{{3, false}, {1024, true}}},
+		"two pictures inside sound":      {"[Parsed_ashowinfo_2 @ 0x2] " + sound + picture + "stereo " + picture + "rate:48000", []logStamp{{398995, true}, {212, false}, {212, false}}},
+		"a title that looks like it":     {"    service_name    : pts: 5 pts_time:5 n: x pts: 7 pts_time:7", nil},
+		"a stamp cut short":              {"[Parsed_showinfo_1 @ 0x1] n: 212 pts:    212", nil},
+		"no stamp":                       {"frame= 212 fps= 25 q=-0.0 size=1 time=00:00:08.48 bitrate=1 speed=1x", nil},
+	} {
+		if got := liveLogStamps(tc.line); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+		// However the reads cut the log, every stamp comes once.
+		log := tc.line + "\r\n" + tc.line + "\n"
+		for cut := range len(log) {
+			for _, second := range []int{cut, (cut + len(log)) / 2} {
+				var got []logStamp
+				w := &lineWriter{fn: func(line string) { got = append(got, liveLogStamps(line)...) }}
+				for _, piece := range []string{log[:cut], log[cut:second], log[second:]} {
+					_, _ = w.Write([]byte(piece))
+				}
+				if want := append(slices.Clone(tc.want), tc.want...); !slices.Equal(got, want) {
+					t.Fatalf("%s, cut at %d and %d: %v, want %v", name, cut, second, got, want)
+				}
+			}
+		}
 	}
 }
 

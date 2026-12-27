@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -223,24 +224,22 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 		if !strings.Contains(line, "showinfo") && (strings.Contains(line, "rror") || strings.Contains(line, "Invalid data")) {
 			d.errorLines.Add(1)
 		}
-		if strings.Contains(line, "Parsed_ashowinfo") {
-			if at, ok := liveFramePTS(line, 1, 48000); ok && at >= 0 {
-				d.audioStart.CompareAndSwap(-1, int64(at))
+		for _, stamp := range liveLogStamps(line) {
+			if stamp.sound {
+				if at := stamp.at(1, 48000); at >= 0 {
+					d.audioStart.CompareAndSwap(-1, int64(at))
+				}
+				continue
 			}
-			return
-		}
-		stamp, ok := liveFramePTS(line, f.FPSDen, f.FPSNum)
-		if !ok {
-			return
-		}
-		d.ptsLines.Add(1)
-		// Never block ffmpeg's log. A log reader that waits for the assembler
-		// stalls ffmpeg itself (it cannot write its next line), and with it
-		// the pictures the assembler is waiting for: a deadlock that froze
-		// live channels every 25-45 s whenever stamps ran 16 ahead of pictures.
-		select {
-		case pts <- stamp:
-		default:
+			d.ptsLines.Add(1)
+			// Never block ffmpeg's log. A log reader that waits for the assembler
+			// stalls ffmpeg itself (it cannot write its next line), and with it
+			// the pictures the assembler is waiting for: a deadlock that froze
+			// live channels every 25-45 s whenever stamps ran 16 ahead of pictures.
+			select {
+			case pts <- stamp.at(f.FPSDen, f.FPSNum):
+			default:
+			}
 		}
 	})
 	if e != nil {
@@ -660,29 +659,54 @@ func (d *continuousDecoder) Diagnostics() string {
 		d.fillSkipped.Load(), time.Duration(d.lastPTS.Load()), d.processExited(), d.stderr.String())
 }
 
-func liveFramePTS(line string, num, den int) (time.Duration, bool) {
-	if !strings.Contains(line, "showinfo") || !strings.Contains(line, " n:") {
-		return 0, false
+// logStamp is one timestamp out of ffmpeg's log, in ticks of its filter's time
+// base; negative for a picture or sound block without one.
+type logStamp struct {
+	ticks int64
+	sound bool
+}
+
+// liveLogStamps reads the stamps of showinfo and ashowinfo in one line of
+// ffmpeg's log. ffmpeg writes a line in pieces, and its picture and sound
+// filters run on two threads: a stamp can stand inside a line the other filter
+// (or a warning) began, without a name of its own. Each stamp is one piece, so
+// what follows it tells whose it is. A picture's stamp that is missed leaves a
+// picture waiting for good: after ten the decoder stands still.
+func liveLogStamps(line string) []logStamp {
+	var stamps []logStamp
+	for {
+		head, tail, ok := strings.Cut(line, " pts:")
+		if !ok {
+			return stamps
+		}
+		line = tail
+		number := strings.TrimRight(head, "0123456789")
+		fields := strings.Fields(tail[:min(len(tail), 160)])
+		if len(number) == len(head) || !strings.HasSuffix(strings.TrimRight(number, " "), "n:") ||
+			len(fields) < 2 || !strings.HasPrefix(fields[1], "pts_time:") {
+			continue
+		}
+		stamp := logStamp{ticks: -1}
+		// Up to 6.0 ffmpeg has the place in the file (pos:) before the format.
+		if i := slices.IndexFunc(fields, func(field string) bool { return strings.HasPrefix(field, "fmt:") }); i > 0 && i+1 < len(fields) {
+			stamp.sound = strings.HasPrefix(fields[i+1], "channel")
+		}
+		if ticks, err := strconv.ParseInt(fields[0], 10, 64); err == nil && ticks >= 0 {
+			stamp.ticks = ticks
+		}
+		stamps = append(stamps, stamp)
 	}
-	_, tail, ok := strings.Cut(line, " pts:")
-	if !ok {
-		return 0, false
-	}
-	fields := strings.Fields(tail)
-	if len(fields) == 0 {
-		return 0, false
-	}
-	ticks, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil || ticks < 0 {
-		return -1, true
-	}
+}
+
+// at is the stamp's time for a tick of num/den seconds, or -1.
+func (s logStamp) at(num, den int) time.Duration {
 	// FFmpeg prints pts_time with limited significant digits, which can
 	// round away whole ticks on channels with a long-running source clock.
-	ns := float64(ticks) * float64(time.Second) * float64(num) / float64(den)
-	if ns >= float64(math.MaxInt64) {
-		return -1, true
+	ns := float64(s.ticks) * float64(time.Second) * float64(num) / float64(den)
+	if s.ticks < 0 || ns >= float64(math.MaxInt64) {
+		return -1
 	}
-	return time.Duration(math.Round(ns)), true
+	return time.Duration(math.Round(ns))
 }
 
 // liveFill skips media a live input never had. When both streams lose the
