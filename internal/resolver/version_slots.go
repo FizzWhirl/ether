@@ -159,13 +159,13 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 			return nil, err
 		}
 		searchExpires := s.detailSearchExpiry(ctx, req)
-		versions, fresh, err := s.detailVariantRead(ctx, req, limit, key, searchExpires)
+		versions, fresh, current, err := s.detailVariantRead(ctx, req, limit, key, searchExpires)
 		if err != nil {
 			return versions, err
 		}
 		versions = s.filterCachedLocalVariants(ctx, req, versions)
 		if positionalMenu(req) {
-			if len(versions) == 0 || (!fresh && !s.detailSnapshotCurrent(key, searchExpires)) {
+			if len(versions) == 0 || !current {
 				// A stable menu gets the same layout on every read. A snapshot
 				// of the same release set lists the same rows however old
 				// it is (the worker refreshes its labels in the background);

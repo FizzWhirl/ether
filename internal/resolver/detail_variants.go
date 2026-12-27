@@ -415,22 +415,27 @@ func (s *Service) cachedSlotMenu(ctx context.Context, req core.ResolveRequest, l
 	return nil
 }
 
-func (s *Service) detailVariantRead(requestCtx context.Context, req core.ResolveRequest, limit int, key [32]byte, searchExpires time.Time) ([]core.ReleaseVariant, bool, error) {
+// detailVariantRead hands out the stored menu and starts a refresh when it has
+// aged. current says whether these very rows were built from searchExpires'
+// inputs, fresh or not: the refresh may store a newer menu before the caller
+// looks again.
+func (s *Service) detailVariantRead(requestCtx context.Context, req core.ResolveRequest, limit int, key [32]byte, searchExpires time.Time) (rows []core.ReleaseVariant, fresh, current bool, err error) {
 	now := s.now()
 	s.bgMu.Lock()
 	entry := s.detailVariants[key]
 	if entry != nil && now.Before(entry.until) && entry.searchExpires.Equal(searchExpires) {
 		result := cloneDetailVariants(entry.variants)
 		s.bgMu.Unlock()
-		return result, true, nil
+		return result, true, true, nil
 	}
 	var stale []core.ReleaseVariant
 	if entry != nil && len(entry.variants) > 0 {
 		stale = cloneDetailVariants(entry.variants)
+		current = entry.searchExpires.Equal(searchExpires)
 	}
 	if s.bgClosed || (entry != nil && entry.pending) || s.detailVariantWorkers >= 2 {
 		s.bgMu.Unlock()
-		return stale, false, nil
+		return stale, false, current, nil
 	}
 	// Gob retains runtime-only identity facts (including alternative titles)
 	// that JSON intentionally omits. Serialize once to own the request's slices
@@ -438,7 +443,7 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 	var request bytes.Buffer
 	if err := gob.NewEncoder(&request).Encode(req); err != nil {
 		s.bgMu.Unlock()
-		return stale, false, err
+		return stale, false, current, err
 	}
 	if s.detailVariants == nil {
 		s.detailVariants = make(map[[32]byte]*detailVariantSnapshot)
@@ -451,7 +456,7 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 		}
 		if len(s.detailVariants) >= 128 {
 			s.bgMu.Unlock()
-			return stale, false, nil
+			return stale, false, current, nil
 		}
 	}
 	if entry == nil {
@@ -473,7 +478,7 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 		s.detailVariantWorkers--
 		s.bgMu.Unlock()
 		s.bgWG.Done()
-		return stale, false, err
+		return stale, false, current, err
 	}
 	// Only the caller that started this refresh owns its completion.
 	// The menu still builds under the resolver's lifetime after a disconnect.
@@ -507,7 +512,7 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 		}
 		s.bgMu.Unlock()
 	}()
-	return stale, false, nil
+	return stale, false, current, nil
 }
 
 // positionalStamp is detailSearchExpiry for a positional menu.
@@ -533,15 +538,6 @@ func (s *Service) positionalStamp(ctx context.Context, req core.ResolveRequest) 
 	}
 	sum := sha256.Sum256(b[:])
 	return time.Unix(0, int64(binary.LittleEndian.Uint64(sum[:8])>>1))
-}
-
-// detailSnapshotCurrent reports a snapshot built from the same inputs as
-// stamp, fresh or not.
-func (s *Service) detailSnapshotCurrent(key [32]byte, stamp time.Time) bool {
-	s.bgMu.Lock()
-	defer s.bgMu.Unlock()
-	entry := s.detailVariants[key]
-	return entry != nil && len(entry.variants) > 0 && entry.searchExpires.Equal(stamp)
 }
 
 func cloneDetailVariants(in []core.ReleaseVariant) []core.ReleaseVariant {
