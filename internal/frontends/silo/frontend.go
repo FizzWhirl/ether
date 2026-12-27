@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -122,6 +123,8 @@ type instance struct {
 	sectionsGen map[int64]uint64
 
 	catchUpCommands catchUpCommandTable
+
+	noVersionsLogged atomic.Int64 // UnixNano
 
 	planOperations [64]sync.Mutex
 	plansMu        sync.Mutex

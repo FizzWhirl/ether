@@ -296,6 +296,7 @@ type App struct {
 	playLogs       *stats.SessionLogSink
 	support        *diagnostics.Recorder
 	cfg            *config.Store
+	noClientIPLog  lanRefusalLogLimiter
 	proxyMu        sync.Mutex
 	pluginLiveTVMu sync.Mutex
 	iptvSyncMu     sync.Mutex

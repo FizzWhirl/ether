@@ -629,7 +629,13 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 }
 
 func (a *App) frontendClientIP(req *http.Request) (netip.Addr, bool) {
-	ip, _ := identity.ClientNet(req, a.trustedProxyPrefixes()...)
+	trusted := a.trustedProxyPrefixes()
+	ip, _ := identity.ClientNet(req, trusted...)
+	if !ip.IsValid() && a.log != nil && a.noClientIPLog.allow(netip.Addr{}) {
+		// Without an address an app can neither sign in nor play.
+		a.log.Warn("An app's request has no client address: the proxy isn't trusted or its headers can't be read",
+			"headers", clientnet.ForwardingHeaders(req), "trusted_proxy", identity.TrustedPeer(req, trusted...))
+	}
 	return ip, ip.IsValid()
 }
 

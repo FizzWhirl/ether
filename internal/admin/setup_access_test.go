@@ -83,6 +83,13 @@ func TestCodeFreeSetupRequiresClientAddressFromConfiguredProxy(t *testing.T) {
 	if !admin.SetupOpen(false, r, trusted) {
 		t.Fatal("the trusted proxy's LAN client can complete local setup")
 	}
+	// The proxy names the visitor in X-Real-IP and passes on what the visitor
+	// wrote into X-Forwarded-For.
+	r.Header.Set("X-Forwarded-For", "192.168.1.5")
+	r.Header.Set("X-Real-IP", "203.0.113.7")
+	if admin.SetupOpen(false, r, trusted) {
+		t.Fatal("a visitor's own header opened setup")
+	}
 }
 
 func TestProxyConsoleAdmission(t *testing.T) {

@@ -1143,7 +1143,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 			// never these generic ones (which supply network locality only).
 			warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{Viewer: v, Device: dev, Protocol: "silo", Item: key, Caps: capability.Client})
 		}
-		if e == nil {
+		if e != nil {
+			i.noteNoVersions(r, key, e)
+		} else {
 			scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: "silo", Caps: capability.Client}
 			listed, e := i.listedSourceVersions(r, scope, d)
 			var versions []frontend.Version
@@ -1160,9 +1162,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				}
 				// Catalog metadata is already authorized. Only playback
 				// needs an offer, which the client can request separately.
-				if i.host.Log != nil {
-					i.host.Log.DebugContext(r.Context(), "silo catalog item offers unavailable", "item", key, "err", e)
-				}
+				i.noteNoVersions(r, key, e)
 				i.finishDetailResponse(w, r, v, d, fileTimelines, out)
 				return
 			}
@@ -1460,6 +1460,20 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	i.finishDetailResponse(w, r, v, d, fileTimelines, out)
+}
+
+// noteNoVersions says in the log, at most once a minute, that a title's page
+// goes out without versions because they couldn't be read, not because there
+// are none. The app shows such a title as not playable.
+func (i *instance) noteNoVersions(r *http.Request, key frontend.RatingKey, err error) {
+	if i.host.Log == nil || r.Context().Err() != nil {
+		return
+	}
+	now, last := time.Now().UnixNano(), i.noVersionsLogged.Load()
+	if now-last < int64(time.Minute) || !i.noVersionsLogged.CompareAndSwap(last, now) {
+		return
+	}
+	i.host.Log.WarnContext(r.Context(), "silo title page sent without versions", "item", key, "err", err)
 }
 
 func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, d frontend.ItemDetail, fileTimelines map[string]fileTimeline, out map[string]any) {
