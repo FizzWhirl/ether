@@ -662,6 +662,13 @@ func TestGuideStaysSmall(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if store.DialectOf(db) == store.Postgres {
+		// PostgreSQL's own cleaning can begin during the import. New words then wait in a
+		// second list of 4 MB, and the index keeps that space. This test cleans by itself.
+		if _, err := db.ExecContext(t.Context(), `ALTER TABLE livetv_airings SET (autovacuum_enabled=false)`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	empty := storedBytes(t, db)
 	refresh()
 	full := storedBytes(t, db)
