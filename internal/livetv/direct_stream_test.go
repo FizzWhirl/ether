@@ -1005,6 +1005,34 @@ func TestClassifySegmentDamageStderr(t *testing.T) {
 			wantDamaged: false,
 		},
 		{
+			name: "side_message_before_the_description",
+			stderr: strings.Join([]string{
+				"[h264 @ 0x1] non-existing SPS 0 referenced in buffering period",
+				"[h264 @ 0x1] non-existing SPS 0 referenced in buffering period",
+			}, "\n") + "\n",
+			wantDamaged: false,
+		},
+		{
+			name: "side_message_before_the_description_repeated",
+			stderr: strings.Join([]string{
+				"[h264 @ 0x1] non-existing SPS 0 referenced in buffering period",
+				"    Last message repeated 1 times",
+			}, "\n") + "\n",
+			wantDamaged: false,
+		},
+		{
+			name: "the_description_is_really_missing",
+			stderr: strings.Join([]string{
+				"[h264 @ 0x1] non-existing SPS 0 referenced in buffering period",
+				"    Last message repeated 1 times",
+				"[h264 @ 0x1] non-existing PPS 0 referenced",
+				"[h264 @ 0x1] decode_slice_header error",
+				"[h264 @ 0x1] no frame!",
+			}, "\n") + "\n",
+			wantDamaged: true,
+			wantSample:  "[h264 @ 0x1] non-existing PPS 0 referenced",
+		},
+		{
 			name:        "single_real_error_below_threshold",
 			stderr:      "[h264 @ 0x1] error while decoding MB 12 8, bytestream -5\n",
 			wantDamaged: false,

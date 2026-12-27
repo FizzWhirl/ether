@@ -1477,6 +1477,10 @@ func isBenignSegmentStderrLine(lower string) bool {
 		return true
 	case strings.Contains(lower, "timestamp discontinuity"):
 		return true
+	case strings.Contains(lower, "non-existing sps") && strings.Contains(lower, "referenced in buffering period"):
+		// A side message stands before the picture's description. A description that is
+		// really missing makes ffmpeg complain about the pictures as well.
+		return true
 	case strings.HasPrefix(lower, "[null @") && strings.Contains(lower, "non monotonically increasing dts"):
 		return true
 	default:
