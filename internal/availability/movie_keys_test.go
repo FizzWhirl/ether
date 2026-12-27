@@ -21,7 +21,7 @@ func TestFilmsKeysLieTogether(t *testing.T) {
 	for key, want := range map[core.RatingKey]bool{core.MovieKey(1): true, core.MovieKey(1 << 31): true, first: true, last: true,
 		core.ShowKey(1): false, series: false, core.SeasonKey(1, 1): false, core.EpisodeKey(1, 1, 1): false} {
 		var in bool
-		if err := db.QueryRowContext(t.Context(), `SELECT `+movieKeys("key")+` FROM (SELECT CAST(? AS INTEGER) AS key)`, int64(key)).Scan(&in); err != nil || in != want {
+		if err := db.QueryRowContext(t.Context(), `SELECT `+movieKeys("key")+` FROM (SELECT CAST(? AS BIGINT) AS key) k`, int64(key)).Scan(&in); err != nil || in != want {
 			t.Errorf("key %d is in the range: %v, want %v, %v", key, in, want, err)
 		}
 	}
