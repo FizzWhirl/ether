@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -25,6 +26,17 @@ func TestPagedSearchAnswersTheGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := newSearchGate(t)
+	// While others keep the database busy, the file is not made at once and the search
+	// says that something else has to answer.
+	for end := time.Now().Add(5 * time.Minute); ; time.Sleep(100 * time.Millisecond) {
+		if ready, err := g.c.StoredSearchReady(t.Context()); err != nil {
+			t.Fatal(err)
+		} else if ready {
+			break
+		} else if time.Now().After(end) {
+			t.Fatal("the file of names was never made")
+		}
+	}
 	var results []gateResult
 	for _, q := range loadGateCorpus(t) {
 		types := q.types()
@@ -35,9 +47,9 @@ func TestPagedSearchAnswersTheGate(t *testing.T) {
 		for _, typ := range types {
 			filters = append(filters, core.Filter{Type: typ})
 		}
-		page, _, err := g.c.StoredRootSearchPage(t.Context(), q.Query, types, filters, core.SearchPageOrder{}, 0, gateLimit, nil, nil, nil, nil)
-		if err != nil {
-			t.Fatalf("%q: %v", q.Query, err)
+		page, handled, err := g.c.StoredRootSearchPage(t.Context(), q.Query, types, filters, core.SearchPageOrder{}, 0, gateLimit, nil, nil, nil, nil)
+		if err != nil || !handled {
+			t.Fatalf("%q: answered %t, %v", q.Query, handled, err)
 		}
 		if page.Total < len(page.Items) {
 			t.Errorf("%q: %d titles shown, %d counted", q.Query, len(page.Items), page.Total)
