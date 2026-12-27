@@ -1002,7 +1002,8 @@ func TestUpdateMarksNoFilmByTheNameOfACopy(t *testing.T) {
 		"a real copy as well":       {copies: map[string]int{screenNamedWeb: 5, realHomeCopy: 32}, shown: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			x, key := digitalFilm(t, 2, tc.copies)
+			// Far ahead: the step goes by the database's clock, not by the test's.
+			x, key := digitalFilm(t, 36500, tc.copies)
 			tx, err := x.s.db.BeginTx(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
