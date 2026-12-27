@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -435,6 +436,9 @@ func (d *decoderAt) FFmpegPath() string { return d.path }
 // Damage in one segment changes nothing. Only a picture that stays broken for
 // three in a row, and as long as three targets, ends the copy.
 func TestOnlyAPictureThatStaysBrokenEndsACopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in for ffmpeg is a shell script")
+	}
 	bin := filepath.Join(t.TempDir(), "ffmpeg")
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\nif grep -q bad; then echo 'error while decoding MB 1 1' >&2; echo 'error while decoding MB 2 2' >&2; fi\n"), 0o755); err != nil {
 		t.Fatal(err)
