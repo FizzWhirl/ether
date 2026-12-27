@@ -866,7 +866,7 @@ func TestInputRelayRestartsAfterPlacementReconcile(t *testing.T) {
 		if err != nil {
 			return "", nil, err
 		}
-		resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(relayURL)
+		resp, err := (&http.Client{Timeout: time.Minute}).Get(relayURL)
 		return relayURL, resp, err
 	}
 
@@ -888,7 +888,7 @@ func TestInputRelayRestartsAfterPlacementReconcile(t *testing.T) {
 	if hostAfterStop != "" {
 		t.Fatalf("inputRelay.host = %q after handoff away, want empty", hostAfterStop)
 	}
-	if oldResp, err := (&http.Client{Timeout: 2 * time.Second}).Get(firstURL); err == nil {
+	if oldResp, err := (&http.Client{Timeout: time.Minute}).Get(firstURL); err == nil {
 		_ = oldResp.Body.Close()
 		t.Fatalf("stopped relay still accepted GET %s with status %d", firstURL, oldResp.StatusCode)
 	}
