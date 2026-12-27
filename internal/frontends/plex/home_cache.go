@@ -619,6 +619,18 @@ func (s *Server) homeRecommendationRevision(viewerID int64) uint64 {
 	return 0
 }
 
+// screenViewer is what a stored screen and the addresses of its rows depend on of a viewer.
+// Both are compared with it, so a screen that is still shown has rows that still open.
+// Nothing on them shows the viewer's picture, and Plex gives that a new address at times.
+func screenViewer(viewer *frontend.User) *frontend.User {
+	if viewer == nil {
+		return nil
+	}
+	of := *viewer
+	of.Thumb = ""
+	return &of
+}
+
 type homeStamp struct {
 	authorization    string
 	own              string // the part of rights that is the viewer's own, and not counted
@@ -642,9 +654,7 @@ func (s homeStamp) matches(other homeStamp, pluginItems bool) bool {
 // and the soft one (a mismatch refreshes behind the response).
 func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeRevision, route string) (homeStamp, string) {
 	restricted := s.viewerRestricted(pr.User)
-	viewerJSON := *pr.User
-	viewerJSON.Thumb = "" // Home doesn't show it
-	userJSON, _ := json.Marshal(viewerJSON)
+	userJSON, _ := json.Marshal(screenViewer(pr.User))
 	var layout, rows, look, limits, catalog, libs, contents, kindSync, availability, pins, grants, accounts, safety, episodeOrder uint64
 	if fn := s.getHost().PageFreshness; fn != nil {
 		f := fn()

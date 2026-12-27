@@ -592,7 +592,12 @@ func TestStoredShelfKeepsItsRowAndLibraryAfterRestart(t *testing.T) {
 	f.srv.testAuth().users["kid"] = core.User{ID: 3, Username: "kid", AllowedLibraries: []core.LibraryID{2}}
 	restart()
 	for name, ask := range asks {
-		if code, c := get(ask); code != http.StatusNotFound {
+		// The row is built for them as they are now, and has nothing.
+		want := http.StatusOK
+		if name == "titles" {
+			want = http.StatusNotFound
+		}
+		if code, c := get(ask); code != want || len(c.Metadata) != 0 {
 			t.Errorf("%s after the library was taken away: %d, %d titles", name, code, len(c.Metadata))
 		}
 	}

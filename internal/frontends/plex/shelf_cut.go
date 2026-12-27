@@ -142,10 +142,10 @@ func (s *Server) shelfAuthorizationScope(ctx context.Context, pr *Request) (stri
 
 // Version the scope so an older generation is a cache miss while a current
 // generation belonging to another viewer still fails authorization.
-const shelfScopePrefix = "v2:"
+const shelfScopePrefix = "v3:"
 
 func (s *Server) shelfScopeHash(pr *Request, rev frontend.HomeRevision) string {
-	user, _ := json.Marshal(pr.User)
+	user, _ := json.Marshal(screenViewer(pr.User))
 	var policy int64
 	if s.viewerRestricted(pr.User) {
 		policy = rev.Policy
@@ -628,7 +628,9 @@ func shelfContainsAll(ctx context.Context, titles []frontend.Title) bool {
 }
 
 // Registered after authentication. Missing shared generations fall through to
-// the current route's build; scope violations still fail current authorization.
+// the current route's build. So does the row of a screen whose generation is of
+// another scope: Home can be shown for longer than that holds. A collection or
+// titles of another scope still fail current authorization.
 func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bool {
 	generation := shelfToken(r.URL.RawQuery)
 	if generation == "" {
@@ -645,6 +647,9 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 		}
 	}
 	scope, valid := s.shelfAuthorizationScope(r.Context(), pr)
+	if valid && g.scope != scope && g.hub.id != "" && strings.HasPrefix(r.URL.Path, "/hubs/items") {
+		return false // built for whoever asks now, with nothing of that generation (readPublishedHub)
+	}
 	if !valid || g.scope != scope {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
