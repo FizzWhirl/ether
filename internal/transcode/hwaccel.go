@@ -429,7 +429,7 @@ func (d hwDetector) testRunTimed(ctx context.Context, args []string, stdout io.W
 		}
 		cmd.hardwareLoad = calibration.load
 		cmd.hardwareDevice = calibration.device
-		cmd.hardwareTry = true
+		cmd.hardwareTry, cmd.hardwareSpeed = true, true
 		if runner, ok := d.runner.(hardwareRunner); ok {
 			res, err := runner.gate.acquire(ctx, cmd, runner.log)
 			if errors.Is(err, errHardwareCapacity) {

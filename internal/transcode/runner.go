@@ -41,7 +41,10 @@ type Command struct {
 	// The RTX video encoder is a separate process from its audio muxer.
 	audioForHardwareVideo bool
 	// Capability probes deliberately try unsupported profiles and options.
-	hardwareProbe              bool
+	hardwareProbe bool
+	// A speed measurement that takes too long says that the way is slow, not that the
+	// card is in trouble.
+	hardwareSpeed              bool
 	hardwareBackend            string
 	hardwareRejectedParameters func() bool
 	hardwareWait               *time.Duration

@@ -339,9 +339,6 @@ func (c *vaapiSpeedCache) demandLocked(key vaapiSpeedKey, sessionDemand bool) (v
 			if result.incomplete {
 				entry.retryDelay = min(vaapiRetryMax, max(vaapiRetryMin, 2*retryDelay))
 				entry.retryAt = c.m.now().Add(entry.retryDelay)
-				if c.m.opts.hardwareCachePath != "" {
-					c.observeLocked(key)
-				}
 			}
 			c.mu.Unlock()
 			if failure != nil {

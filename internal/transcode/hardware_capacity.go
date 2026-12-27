@@ -647,7 +647,7 @@ func (r hardwareRunner) runReserved(ctx context.Context, c Command, res *hardwar
 	if left, ok := errors.AsType[*leftBehind](err); ok && res != nil {
 		res.leaveBehind(left.gone)
 	}
-	if res != nil && err != nil && (errors.Is(context.Cause(ctx), errDownloadStalled) || ctx.Err() == context.DeadlineExceeded || (!c.hardwareProbe && ctx.Err() == nil)) {
+	if res != nil && err != nil && !c.hardwareSpeed && (errors.Is(context.Cause(ctx), errDownloadStalled) || ctx.Err() == context.DeadlineExceeded || (!c.hardwareProbe && ctx.Err() == nil)) {
 		res.coolDown()
 	}
 	return err
