@@ -556,6 +556,13 @@ func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err err
 	if cause == tripConnect && errors.Is(err, ErrAuthFailed) {
 		d = b.loginRestLocked()
 	}
+	// Once a full account has no socket left, ask only the recovery
+	// probe. A place may come free while another application is running.
+	if _, full := err.(noPlaceError); full && errors.Is(err, ErrConnectionLimit) {
+		d = min(d, 2*waitedRest)
+	} else if errors.Is(err, errNoAnswer) {
+		d = max(d, waitedRest)
+	}
 	backoff = d
 	*until = b.now().Add(d)
 	if cause == tripConnect {
