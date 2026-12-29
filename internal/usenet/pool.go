@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -112,6 +113,8 @@ type pool struct {
 	dials         atomic.Int64
 	connSeq       atomic.Int64
 	tcpTime       atomic.Int64
+	alternative   atomic.Bool  // another provider can be asked during teardown
+	handshake     atomic.Int64 // how long the last sign-in took, see lateAfter
 	tlsTime       atomic.Int64
 	greetingTime  atomic.Int64
 	authTime      atomic.Int64
@@ -357,6 +360,7 @@ func (p *pool) dialHandshake(ctx context.Context, message string, probe bool, po
 	if !start.IsZero() {
 		attempt = new(dialAttempt)
 	}
+	began := time.Now()
 	c, err := Dial(context.WithValue(ctx, socketDialPolicyKey{}, policy), p.dialOptions(attempt))
 	if err == nil && attempt != nil {
 		p.log.Debug(message, "tcp", attempt.tcp, "tls", attempt.tls,
@@ -365,6 +369,7 @@ func (p *pool) dialHandshake(ctx context.Context, message string, probe bool, po
 	}
 	if err == nil {
 		p.brk.loginAccepted()
+		p.handshake.Store(int64(time.Since(began)))
 	}
 	return c, err
 }
@@ -656,13 +661,23 @@ func (p *pool) dialConn(ctx context.Context, probe uint64, prio core.Priority, h
 		p.releaseFailedDial(false)
 		return nil, ferr
 	}
-	if probe == 0 && !hedge && wakeIdle {
+	if probe == 0 && !hedge && (wakeIdle || prio == core.PriorityLive || core.ExplicitPlay(ctx)) {
 		return p.dialDetachable(ctx, ticket, policy)
 	}
-	c, err := p.dialHandshake(ctx, "usenet: connection dialed", probe != 0, policy)
+	dialCtx := ctx
+	if probe != 0 && p.establishedCount() == 0 {
+		// What is asked waits for this one's result.
+		var stop context.CancelFunc
+		dialCtx, stop = context.WithTimeout(ctx, p.lateAfter())
+		defer stop()
+	}
+	c, err := p.dialHandshake(dialCtx, "usenet: connection dialed", probe != 0, policy)
 	if err != nil {
 		// Keep this dial in the wave until its refusal is accounted for.
 		defer p.releaseFailedDial(policy.admitted(err))
+		if dialCtx.Err() != nil && ctx.Err() == nil {
+			return nil, p.late(probe)
+		}
 		return nil, p.accountDialFailure(ctx, err, probe, hedge, ticket)
 	}
 	p.dials.Add(1)
@@ -700,7 +715,12 @@ func (p *pool) accountDialFailure(dialCtx context.Context, err error, probe uint
 			// The server is up and serving our other connections (the
 			// account is at its real connection limit, now learned), or
 			// it is still tearing down a socket we closed. Either way
-			// keep the provider in rotation.
+			// keep the provider in rotation, unless it gives us no
+			// connection at all.
+			if !hedge && p.noPlace(time.Now()) {
+				p.awayFor(probe, err)
+				return cmp.Or(p.brk.allow(), err)
+			}
 			p.brk.noteError(err)
 			return atLimitError{err: err, teardown: kind == refusalTeardown}
 		}
@@ -715,6 +735,46 @@ func (p *pool) accountDialFailure(dialCtx context.Context, err error, probe uint
 		}
 	}
 	return err
+}
+
+// Give a first sign-in a head start. Two silent providers in succession
+// must still leave time to open a different copy. A slow successful
+// sign-in increases the allowance on the next attempt.
+const loginHeadStart = DefaultBackoffMin
+
+type noPlaceError struct{ error }
+
+func (e noPlaceError) Unwrap() error { return e.error }
+
+// errNoAnswer is a new connection the server has accepted and then not answered.
+var errNoAnswer = fmt.Errorf("nntp: no answer to a new connection: %w", os.ErrDeadlineExceeded)
+
+// late rests a provider that has not answered a new connection in time.
+func (p *pool) late(probe uint64) error {
+	p.awayFor(probe, errNoAnswer)
+	return connectError{cmp.Or(p.brk.allow(), errNoAnswer)}
+}
+
+// lateAfter is when a new connection is late. A far or slow server takes long for each.
+func (p *pool) lateAfter() time.Duration {
+	return min(max(loginHeadStart, 2*time.Duration(p.handshake.Load())), p.o.DialTimeout)
+}
+
+// An account with no usable connection can give way on its first
+// refusal. Without an alternative keep waiting for a line we closed:
+// the server can take teardownFor to return its place.
+func (p *pool) noPlace(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.live == p.limit.dialing && (p.alternative.Load() || now.Sub(p.limit.leftAt) >= teardownFor)
+}
+
+// awayFor rests a provider that gives us no connection.
+func (p *pool) awayFor(probe uint64, err error) {
+	p.errs.Add(1)
+	if d := p.brk.connLimitFailure(probe, noPlaceError{err}); d > 0 {
+		p.log.Warn("usenet: provider gives no connection; backing off", "outcome", logredact.ErrorKind(err), "backoff", d)
+	}
 }
 
 // connectFailed counts a failed handshake against the provider.
@@ -753,6 +813,7 @@ func (p *pool) dialDetachable(ctx context.Context, ticket dialTicket, policy soc
 	handoff := make(chan dialOutcome, 1)
 	done := make(chan struct{})
 	detached := false
+	var lateRecorded chan struct{} // closed when the waiting caller has opened backoff
 
 	go func() {
 		defer close(done)
@@ -762,11 +823,20 @@ func (p *pool) dialDetachable(ctx context.Context, ticket dialTicket, policy soc
 
 		c, err := p.dialHandshake(dialCtx, "usenet: connection dialed", false, policy)
 		if err != nil {
-			ferr := p.accountDialFailure(dialCtx, err, 0, false, ticket)
 			p.mu.Lock()
-			if detached {
+			again := lateRecorded != nil && isNetworkError(err)
+			p.mu.Unlock()
+			ferr := err
+			if !again {
+				ferr = p.accountDialFailure(dialCtx, err, 0, false, ticket)
+			}
+			p.mu.Lock()
+			switch {
+			case lateRecorded != nil:
+				p.limit.lateDialing = false
+			case detached:
 				p.limit.detachedDialing--
-			} else {
+			default:
 				handoff <- dialOutcome{err: ferr}
 			}
 			p.live--
@@ -790,19 +860,67 @@ func (p *pool) dialDetachable(ctx context.Context, ticket dialTicket, policy soc
 			}
 			return
 		}
-		p.limit.detachedDialing--
+		if lateRecorded != nil {
+			p.limit.lateDialing = false
+		} else {
+			p.limit.detachedDialing--
+		}
 		resized := p.dialSucceededLocked(ticket)
 		p.mu.Unlock()
 		if resized {
 			p.applySize()
 		}
+		if lateRecorded != nil {
+			// A late success must clear the rest after it was recorded.
+			<-lateRecorded
+			if err := p.firstCommand(p.ctx, c); err != nil {
+				p.discard(c)
+				return
+			}
+			p.brk.connectOK(0)
+		}
 		p.depositDetachedConn(c)
 	}()
 
+	// A read with no alternate provider or copy needs this connection.
+	var deadline <-chan time.Time
+	if p.alternative.Load() || core.ExplicitPlay(ctx) {
+		late := time.NewTimer(p.lateAfter())
+		defer late.Stop()
+		deadline = late.C
+	}
 	select {
 	case out := <-handoff:
 		<-done
 		return out.c, out.err
+	case <-deadline:
+		p.mu.Lock()
+		// One of them goes on: a server can be slower than any before.
+		goesOn := !p.limit.lateDialing
+		if goesOn {
+			select {
+			case out := <-handoff:
+				p.mu.Unlock()
+				<-done
+				return out.c, out.err
+			default:
+			}
+			detached = true
+			lateRecorded = make(chan struct{})
+			defer close(lateRecorded)
+			p.limit.lateDialing = true
+		}
+		p.mu.Unlock()
+		if !goesOn {
+			// The remaining late dials need no separate rest.
+			cancelDial()
+			<-done
+			if out := <-handoff; out.c != nil {
+				return out.c, nil
+			}
+			return nil, connectError{cmp.Or(p.brk.allow(), errNoAnswer)}
+		}
+		return nil, p.late(0)
 	case <-ctx.Done():
 		p.mu.Lock()
 		select {
@@ -1088,6 +1206,9 @@ func (p *pool) finishClose(c *Conn, quit bool) {
 	}
 	p.mu.Lock()
 	p.limit.closing--
+	if !c.lost {
+		p.limit.leftAt = time.Now()
+	}
 	p.noteCloseLocked(1)
 	p.signalDialLocked()
 	p.mu.Unlock()
@@ -1133,6 +1254,7 @@ func (p *pool) discardClosedIdle() {
 	keep := p.idle[:0]
 	for _, c := range p.idle {
 		if c.idlePeerClosed() {
+			c.lost = true
 			closed = append(closed, c)
 		} else {
 			keep = append(keep, c)
