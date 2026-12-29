@@ -9,93 +9,81 @@ import (
 	"time"
 )
 
-func TestXtreamConnectionLimitSharedAcrossNodes(t *testing.T) {
+// A lease tells what an Xtream login plays. It refuses nothing, also past the login's own
+// limit, and goes with its playback, but not while another playback of the same has it.
+func TestAnXtreamLeaseOnlyCounts(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := context.Background()
 	now := time.Now()
 	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,username,title,active,created_at,updated_at,stream_limit) VALUES(1,'viewer','Viewer',1,0,0,3)`); err != nil {
 		t.Fatal(err)
 	}
-	for _, ref := range []string{"grant", "second"} {
-		if _, err := db.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,surface,device_id,client,product,version,created,last_used,expires,xtream_stream_limit) VALUES(?,1,'xtream','tv','','','',0,0,?,?)`, ref, now.Add(time.Hour).UnixMilli(), map[string]int{"grant": 2}[ref]); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := db.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,surface,device_id,client,product,version,created,last_used,expires,xtream_stream_limit) VALUES('grant',1,'xtream','tv','','','',0,0,?,2)`, now.Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
 	}
-	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Now: func() time.Time { return now }}}
-	one := &lazyStreams{db: db, broker: b, protocol: "xtream", grants: xtreamGrants{}}
-	two := &lazyStreams{db: db, broker: b, protocol: "xtream", grants: xtreamGrants{}}
+	b := &Broker{deps: BrokerDeps{DB: db, SurfacePolicy: testSessionPolicy, Now: func() time.Time { return now }}, sessions: map[string]*brokerSession{}}
+	s := &lazyStreams{db: db, broker: b, protocol: "xtream", grants: xtreamGrants{}}
 	r := httptest.NewRequest("GET", "http://ether.test/file", nil)
 	r.RemoteAddr = "192.0.2.1:1234"
-	admit := func(s *lazyStreams, ref, item string, want bool) {
+	plays := func(item string) xtreamLeaseKey {
 		t.Helper()
-		peer, target, err := xtreamBinding(r, "", item)
+		_, release, err := s.acquireXtreamConnection(r, "grant", 1, "", item, "tv-"+item)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("%s: %v", item, err)
 		}
-		err = s.admitXtream(ctx, ref, 1, peer, target, "", xtreamConnectionTTL, true)
-		if (err == nil) != want {
-			t.Fatalf("%s/%s admission=%v want=%v", ref, item, err, want)
-		}
-	}
-	has := func(ref, item string, want bool) {
-		t.Helper()
-		_, target, _ := xtreamBinding(r, "", item)
-		var count int
-		err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_xtream_connections WHERE grant_reference=? AND target=? AND expires>?`, ref, target, now.UnixMilli()).Scan(&count)
-		if err != nil || (count == 1) != want {
-			t.Fatalf("%s/%s present=%d want=%v err=%v", ref, item, count, want, err)
-		}
-	}
-	admit(one, "grant", "movie/1", true)
-	now = now.Add(time.Millisecond)
-	admit(two, "grant", "movie/2", true)
-	has("grant", "movie/1", true) // below the cap: multi-view preserves the first
-	now = now.Add(time.Millisecond)
-	admit(two, "grant", "movie/1", true) // renewal does not change creation order
-	admit(one, "grant", "movie/3", true) // at device cap: newest wins immediately
-	has("grant", "movie/1", false)
-	has("grant", "movie/2", true)
-	has("grant", "movie/3", true)
-	// Superseded lazy segments cannot resurrect their removed admission.
-	if _, release, err := two.acquireXtreamConnection(r, "grant", 1, "", "movie/1"); err == nil {
 		release()
-		t.Fatal("superseded stream renewed")
+		_, target, _ := xtreamBinding(r, "", item)
+		return xtreamLeaseKey{"grant", target}
 	}
-	admit(two, "second", "movie/4", true) // shared viewer cap is now full
-	r.RemoteAddr = "192.0.2.2:1234"
-	admit(one, "second", "movie/5", false) // a different peer cannot supersede
-	r.RemoteAddr = "192.0.2.1:1234"
-	now = now.Add(time.Millisecond)
-	admit(one, "second", "movie/5", true) // same peer can switch at viewer cap
-	has("second", "movie/4", false)
-	has("second", "movie/5", true)
-	if limit, err := one.AppConnectionLimit(ctx, "password"); err != nil || limit != 2 {
-		t.Fatal("effective min", limit, err)
+	active := func(what string, want int) {
+		t.Helper()
+		if n, err := s.AppConnections(ctx, "password"); err != nil || n != want {
+			t.Fatalf("%s: %d active, %v, want %d", what, n, err, want)
+		}
 	}
-	if active, err := one.AppConnections(ctx, "password"); err != nil || active != 2 {
-		t.Fatal("active count", active, err)
+	for _, item := range []string{"movie/1", "movie/2", "movie/3"} {
+		plays(item)
 	}
-	// With no lease on the requesting login, viewer capacity cannot be stolen.
-	if _, err := db.ExecContext(ctx, `DELETE FROM sessions_xtream_connections WHERE grant_reference='second'`); err != nil {
+	active("three at a limit of two", 3)
+	if limit, err := s.AppConnectionLimit(ctx, "password"); err != nil || limit != 2 {
+		t.Fatal("effective limit", limit, err)
+	}
+
+	written := now.UnixMilli()
+	old, again := &brokerSession{xtreamLease: plays("movie/1"), xtreamWritten: written}, &brokerSession{xtreamLease: plays("movie/1"), xtreamWritten: written}
+	old.public.ViewerID, again.public.ViewerID = 1, 1
+	b.sessions["again"] = again
+	b.mu.Lock()
+	b.dropXtreamLeaseLocked(old)
+	b.mu.Unlock()
+	active("one of two playbacks of the same is over", 3)
+	delete(b.sessions, "again")
+	b.mu.Lock()
+	b.dropXtreamLeaseLocked(again)
+	b.mu.Unlock()
+	for deadline := time.Now().Add(mustCome); ; time.Sleep(10 * time.Millisecond) {
+		if n, _ := s.AppConnections(ctx, "password"); n == 2 {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("the lease stayed after its playback: %d", n)
+		}
+	}
+	// Another server plays the same film again before the end of the old playback is noted.
+	late := xtreamLeaseWrite{xtreamLeaseKey: plays("movie/2"), viewer: 1, created: written, drop: true}
+	now = now.Add(time.Second)
+	plays("movie/2")
+	if err := b.writeXtreamLease(ctx, db, late); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE auth_users SET stream_limit=2 WHERE id=1`); err != nil {
+	active("a late end", 2)
+	now = now.Add(xtreamConnectionTTL + time.Second)
+	active("nobody asked any more", 0)
+	if _, err := db.ExecContext(ctx, `UPDATE identity_grants SET revoked=1`); err != nil {
 		t.Fatal(err)
 	}
-	admit(two, "second", "movie/6", false)
-	// At cap one an actively renewed same-peer stream switches immediately.
-	if _, err := db.ExecContext(ctx, `DELETE FROM sessions_xtream_connections`); err != nil {
-		t.Fatal(err)
+	if _, _, err := s.acquireXtreamConnection(r, "grant", 1, "", "movie/2", "tv-movie/2"); err == nil {
+		t.Fatal("a login that was taken back still plays")
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE identity_grants SET xtream_stream_limit=1 WHERE hash='grant'`); err != nil {
-		t.Fatal(err)
-	}
-	admit(one, "grant", "live/one", true)
-	admit(two, "grant", "live/two", true)
-	has("grant", "live/one", false)
-	has("grant", "live/two", true)
-	now = now.Add(31 * time.Second)
-	admit(two, "second", "movie/6", true)
 }
 
 type xtreamGrants struct{}
@@ -104,3 +92,69 @@ func (xtreamGrants) GrantReference(context.Context, string, string) (string, *co
 	return "grant", &core.Viewer{ID: 1}, nil
 }
 func (xtreamGrants) ValidateGrantReference(context.Context, string, string, int64) error { return nil }
+
+// One viewer's sign-in waits for the database. The stream of another one is noted meanwhile.
+func TestASlowDatabaseHoldsUpNoOtherLease(t *testing.T) {
+	db := store.OpenTest(t)
+	db.SetMaxOpenConns(1)
+	taken, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	apply := make(chan struct{})
+	writes := store.NewOutbox(store.OutboxOptions[xtreamLeaseKey, xtreamLeaseWrite]{Name: "leases", Cap: 8,
+		Apply: func(context.Context, xtreamLeaseKey, xtreamLeaseWrite) error { <-apply; return nil }})
+	defer writes.Close(context.Background())
+	defer close(apply)
+	b := &Broker{deps: BrokerDeps{DB: db, SurfacePolicy: testSessionPolicy, Now: time.Now}, sessions: map[string]*brokerSession{}, xtreamWrites: writes}
+	s := &lazyStreams{db: db, broker: b, protocol: "xtream", grants: xtreamGrants{}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waits := db.Stats().WaitCount
+	go s.AppConnections(ctx, "password")
+	for db.Stats().WaitCount == waits {
+		time.Sleep(time.Millisecond)
+	}
+	noted := make(chan struct{})
+	go func() {
+		defer close(noted)
+		_ = b.writeXtreamLease(ctx, db, xtreamLeaseWrite{xtreamLeaseKey: xtreamLeaseKey{"other", "film"}, viewer: 2})
+	}()
+	select {
+	case <-noted:
+	case <-time.After(mustCome):
+		t.Error("it waits for the database of somebody else")
+	}
+}
+
+// filmHost notes the name under which a film is counted while it opens.
+type filmHost struct {
+	lazyChannelBackend
+	client string
+}
+
+func (f *filmHost) OpenFilm(ctx context.Context, _ *core.Viewer, caps core.ClientCaps, open func(context.Context) error) error {
+	f.client = caps.ClientID
+	return open(ctx)
+}
+
+// Live TV finds the film that is being opened among the playbacks: it must not take it for
+// another one of the same viewer.
+func TestAFilmIsKnownByItsNameWhileItOpens(t *testing.T) {
+	world := newLinkWorld(t, "xtream")
+	films := &filmHost{}
+	films.allowed.Store(true)
+	world.servers[0].broker.deps.Live = films
+	world.servers[0].want("a film", world.link(t, "film", 0), 200)
+	world.servers[0].broker.mu.Lock()
+	defer world.servers[0].broker.mu.Unlock()
+	for _, playing := range world.servers[0].broker.sessions {
+		if playing.clientID != films.client {
+			t.Errorf("it plays as %q and opened as %q", playing.clientID, films.client)
+		}
+	}
+	if films.client == "" {
+		t.Error("Live TV was not asked")
+	}
+}

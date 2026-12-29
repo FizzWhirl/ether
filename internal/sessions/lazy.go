@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -452,7 +453,7 @@ func sameLazyDecision(a, b frontend.PlanRequest) bool {
 		r.Device.Client = ""
 		r.Device.DeviceName = ""
 		r.Caps.DeviceName = ""
-		r.Caps.ClientID = ""
+		r.Caps.ClientID, r.Caps.App = "", ""
 		r.Caps.Remote = false
 		return r
 	}
@@ -576,6 +577,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	r = r.WithContext(core.WithPressed(r.Context(), time.Now()))
 	rest, ok := strings.CutPrefix(r.URL.Path, frontend.LazyStreamPathPrefix)
 	lineup := false
 	if !ok {
@@ -675,7 +677,12 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req := stored.PlanRequest
 	req.Caps.StaticRead, _ = r.Context().Value(staticReadKey{}).(bool)
 	if lineup {
+		// Every television with this address has the same name. Each channel is a player
+		// of its own, so that one doesn't end or hold up another.
 		req.Channel = channel
+		req.Caps.App = req.Device.ID
+		req.Device.ID += "-" + lazyHash(channel)[:16]
+		req.Caps.ClientID = req.Device.ID
 	}
 	if stored.HLS != nil && (stored.HLS.Format != frontend.StreamHLS || stored.HLS.Position < 0 || stored.HLS.SegmentDuration < 0 || req.Channel != "") {
 		http.NotFound(w, r)
@@ -686,6 +693,8 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ip, ok := s.clientIP(r); ok && ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() {
 			req.Caps.ClientIP = ip.Unmap().String()
 			req.Caps.Remote = !s.playbackLAN(ip)
+			ctx = core.WithAskedFrom(ctx, req.Caps.ClientIP)
+			r = r.WithContext(ctx)
 		} else {
 			req.Caps.ClientIP = ""
 			req.Caps.Remote = true
@@ -855,27 +864,16 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if s.protocol == "xtream" {
-		target := strconv.FormatInt(int64(req.Item), 10) + "/" + req.Channel
-		if stateless && !mediacheck.Silent(ctx) && (tail == "file" || tail == "hls/master.m3u8" || liveEntryTail(tail)) {
-			if err := s.prepareXtreamConnection(r, reference, viewerID, tokenPeer, target, req.Device.ID); err != nil {
-				frontend.WriteAppConnectionError(w, r, err)
-				return
-			}
-		}
-		streamCtx, release, err := s.acquireXtreamConnection(r, reference, viewerID, tokenPeer, target)
-		if policyUnanswered(err) {
-			refuseLink(w, r, err)
-			return
-		}
+		streamCtx, release, err := s.acquireXtreamConnection(r, reference, viewerID, tokenPeer, xtreamTarget(req), req.Device.ID)
 		if err != nil {
-			http.Error(w, "Connection limit reached", http.StatusTooManyRequests)
+			refuseLink(w, r, err)
 			return
 		}
 		defer release()
 		ctx = streamCtx
 		r = r.WithContext(ctx)
 	}
-	unlock, err := s.broker.gates.Acquire(ctx, "lazy/"+hash)
+	unlock, err := s.broker.gates.Acquire(ctx, "lazy/"+binding)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -894,6 +892,9 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if entry.id != "" && s.broker.sessions[entry.id] == nil {
 			delete(s.broker.lazySessions, key)
 		}
+	}
+	if s.broker.lazySessions[binding].id == "" && s.protocol == "xtream" && req.Channel != "" && liveEntryTail(tail) {
+		s.joinChannelLocked(binding, viewerID, req)
 	}
 	id := s.broker.lazySessions[binding].id
 	s.broker.mu.Unlock()
@@ -914,7 +915,17 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			id = ""
 		} else if req.Channel != "" && existing.live && existing.public.Channel == req.Channel {
-			existingLive = existing
+			if live, ok := s.broker.deps.Live.(interface{ Running(string) bool }); ok && liveEntryTail(tail) && !mediacheck.Silent(ctx) && !live.Running(existing.playID) {
+				// The channel ended, for another one of this viewer's or left alone. Whoever
+				// asks for it again starts it again.
+				if err := s.broker.Stop(ctx, access, id); err != nil && !errors.Is(err, core.ErrNotFound) {
+					refuseLink(w, r, err)
+					return
+				}
+				id = ""
+			} else {
+				existingLive = existing
+			}
 		} else if req.Channel != "" {
 			id = ""
 		} else if existing.originalReplaced && stored.HLS == nil && r.URL.Query().Get("sourceRevision") != existing.sourceETag {
@@ -987,18 +998,33 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// lazy and static stream routes. Link issuance and HEAD are probes.
 		req.Intent.ViewerPlay = r.Method == http.MethodGet && req.Item != 0 &&
 			(s.protocol == "stremio" || s.protocol == "jellyfin" || s.protocol == "emby")
-		plan, err := s.broker.Plan(planCtx, req)
+		if s.protocol == "xtream" {
+			if _, limit, err := s.xtreamLimits(ctx, s.db, reference, viewerID); err == nil {
+				req.Caps.AppLimit = limit
+			}
+		}
+		open := func(ctx context.Context) error {
+			plan, err := s.broker.Plan(ctx, req)
+			if err != nil {
+				return err
+			}
+			decision = plan.Decision.Kind
+			session, err := s.broker.Open(ctx, frontend.OpenRequest{Viewer: viewer, Device: req.Device, Protocol: s.protocol, PlanID: plan.ID})
+			id = session.ID
+			return err
+		}
+		if films, ok := s.broker.deps.Live.(FilmOpener); ok && req.Item != 0 {
+			err = films.OpenFilm(planCtx, viewer, s.broker.playCaps(viewer, s.protocol, req.Device, req.Caps), open)
+		} else {
+			err = open(planCtx)
+		}
 		if err != nil {
+			if id != "" {
+				reserved = !s.discardOpened(ctx, access, id) // else the retry worker has it
+			}
 			s.writePlaybackError(w, r, err)
 			return
 		}
-		decision = plan.Decision.Kind
-		session, err := s.broker.Open(ctx, frontend.OpenRequest{Viewer: viewer, Device: req.Device, Protocol: s.protocol, PlanID: plan.ID})
-		if err != nil {
-			s.writePlaybackError(w, r, err)
-			return
-		}
-		id = session.ID
 		opened = true
 		s.broker.mu.Lock()
 		if s.broker.lazySessions == nil {
@@ -1012,6 +1038,11 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.broker.lazySessions[binding] = entry
 		if live := s.broker.sessions[id]; stateless && live != nil {
 			live.lazyKey = lazyHash(token) + "/" + base64.RawURLEncoding.EncodeToString([]byte(channel))
+		}
+		if entry := s.broker.sessions[id]; s.protocol == "xtream" && entry != nil {
+			if _, target, err := xtreamBinding(r, tokenPeer, xtreamTarget(req)); err == nil {
+				entry.xtreamLease, entry.xtreamWritten = xtreamLeaseKey{reference, target}, s.broker.deps.Now().UnixMilli()
+			}
 		}
 		s.broker.mu.Unlock()
 	}
@@ -1206,6 +1237,11 @@ func (s *lazyStreams) writePlaybackError(w http.ResponseWriter, r *http.Request,
 		http.Error(w, "playback unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if errors.As(err, new(*core.ViewerStreamLimitError)) {
+		frontend.SetPlaybackRetry(w, "viewer_capacity", 5)
+		http.Error(w, frontend.PlaybackStreamLimitMessage(r.Header.Get("Accept-Language")), http.StatusServiceUnavailable)
+		return
+	}
 	var reqLang *core.RequiredAudioLanguageError
 	if errors.As(err, &reqLang) {
 		http.Error(w, reqLang.Error(), http.StatusUnprocessableEntity)
@@ -1374,6 +1410,23 @@ func answered(ctx context.Context, databaseAway func(context.Context) bool, chec
 		}
 	}
 	return err
+}
+
+// joinChannelLocked lets another link of the same sign-in, address and channel read the
+// stream that runs. Two televisions like that can't be told apart, and with an M3U list they
+// have one link: the second must not end the first. Caller holds the broker's lock.
+func (s *lazyStreams) joinChannelLocked(binding string, viewer int64, req frontend.PlanRequest) {
+	b := s.broker
+	if len(b.lazySessions) >= maxLazyBindings {
+		return
+	}
+	for _, entry := range b.lazySessions {
+		if other := b.sessions[entry.id]; other != nil && other.live && other.public.ViewerID == viewer && other.public.Protocol == s.protocol &&
+			other.public.Device.ID == req.Device.ID && other.public.Channel == req.Channel && slices.Equal(other.caps.HLSContainers, req.Caps.HLSContainers) {
+			b.lazySessions[binding] = entry
+			return
+		}
+	}
 }
 
 // staysOn reports whether a running stream goes on for a viewer who may have changed

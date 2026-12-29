@@ -2,9 +2,13 @@ package livetv
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 )
+
+// providerInputRef names one input of one provider account.
+type providerInputRef struct{ source, key string }
 
 func providerInputKey(raw string, headers http.Header, rawHeaders map[string]string) string {
 	return tapKey(raw+"\x00"+tapKey("", redirectMediaHeaders(rawHeaders)), headers)
@@ -21,7 +25,7 @@ func (r *tapRegistry) unmanagedInUseLocked(source string) int {
 }
 
 func (r *tapRegistry) inUseLocked(source string) int {
-	return len(r.inputs[source]) + r.unmanagedInUseLocked(source) + r.external[source]
+	return len(r.inputs[source]) + r.unmanagedInUseLocked(source) + r.external[source] + len(r.kept[source])
 }
 
 func (r *tapRegistry) inUse(source string) int {
@@ -37,18 +41,35 @@ func (s *Service) holdProviderInput(source, key string, limit int) (func(), erro
 	return s.acquireProviderInput(context.Background(), source, key, limit)
 }
 
-type providerInputRef struct{ source, key string }
-
 func (s *Service) acquireProviderInput(ctx context.Context, source, key string, limit int) (func(), error) {
 	if source == "" {
 		return nil, nil
 	}
 	r := &s.inputRelay.taps
+	if ctx.Value(spareKey{}) == nil {
+		release, err := s.takeProviderInput(ctx, source, key, limit)
+		if errors.Is(err, ErrProviderBusy) && r.endSpares(source) {
+			return s.takeProviderInput(ctx, source, key, limit)
+		}
+		return release, err
+	}
+	// A backup is opened while its channel's own input is silent, and may have the last
+	// place: whoever presses gets it back (endSpares). It takes none while somebody waits.
+	if r.wanted(source) {
+		return nil, ErrProviderBusy
+	}
+	return s.takeProviderInput(ctx, source, key, limit)
+}
+
+func (s *Service) takeProviderInput(ctx context.Context, source, key string, limit int) (func(), error) {
+	r := &s.inputRelay.taps
 	r.mu.Lock()
 	keys := r.inputs[source]
-	input := providerInputRef{source, key}
-	if r.retiringInputs[input] || keys[key] == 0 && (limit > 0 && r.inUseLocked(source) >= limit ||
-		ctx.Value(dvrTuneKey{}) != nil && r.waitingViewers[source] > 0) {
+	inUse, mine := r.inUseLocked(source), false
+	if rec := recorderOf(ctx); rec != nil && r.kept[source][rec.job.ID] {
+		inUse, mine = inUse-1, true
+	}
+	if keys[key] == 0 && (limit > 0 && inUse >= limit || ctx.Value(dvrTuneKey{}) != nil && !mine && r.waitingViewers[source] > 0) {
 		r.mu.Unlock()
 		return nil, ErrProviderBusy
 	}
@@ -68,7 +89,6 @@ func (s *Service) acquireProviderInput(ctx context.Context, source, key string, 
 			keys[key]--
 			if keys[key] == 0 {
 				delete(keys, key)
-				delete(r.retiringInputs, input)
 			}
 			if len(keys) == 0 {
 				delete(r.inputs, source)
@@ -95,24 +115,4 @@ func (r *tapRegistry) preferViewer(source string) func() {
 		}
 		r.mu.Unlock()
 	}
-}
-
-func (r *tapRegistry) retireInput(input providerInputRef, limit int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.retiringInputs[input] || r.inputs[input.source][input.key] != 1 ||
-		limit > 0 && r.inUseLocked(input.source) > limit {
-		return false
-	}
-	if r.retiringInputs == nil {
-		r.retiringInputs = make(map[providerInputRef]bool)
-	}
-	r.retiringInputs[input] = true
-	return true
-}
-
-func (r *tapRegistry) inputReleased(input providerInputRef) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.inputs[input.source][input.key] == 0
 }

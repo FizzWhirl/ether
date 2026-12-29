@@ -231,7 +231,18 @@ func (m *Manager) waitSlotChangeLocked(ctx context.Context, retired <-chan struc
 
 // Only the first viewer can claim a slot or preempt a background/remote holder.
 // Keep m.mu held on success so the caller can immediately charge the budget.
+type heldPlaceKey struct{}
+
+// WithHeldPlace is for a start that follows an encoder of its own, whose place it gives back
+// as soon as it has the new one. As long as holds says so nobody can come in between.
+func WithHeldPlace(ctx context.Context, holds func() bool) context.Context {
+	return context.WithValue(ctx, heldPlaceKey{}, holds)
+}
+
 func (m *Manager) waitViewerSlotLocked(ctx context.Context, retired <-chan struct{}, group string, wait, reclaimLive bool) error {
+	if holds, _ := ctx.Value(heldPlaceKey{}).(func() bool); holds != nil && holds() && !m.closed {
+		return ctx.Err()
+	}
 	turn := m.slotViewers.PushBack(struct{}{})
 	defer func() {
 		m.slotViewers.Remove(turn)

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/hoststat"
 )
 
@@ -25,6 +26,8 @@ type stallWriter struct {
 	writing       bool
 	status        int
 	trackProgress bool
+	offer         func()    // told before something of a film is written
+	took          func(int) // and after it
 }
 
 func newStallWriter(w http.ResponseWriter, timeout time.Duration) *stallWriter {
@@ -101,6 +104,17 @@ func (w *stallWriter) finishWrite(n int) {
 }
 
 func (w *stallWriter) Write(p []byte) (n int, err error) {
+	if w.offer != nil && w.status < http.StatusBadRequest {
+		return core.WriteParts(p, func(part []byte) (n int, err error) {
+			w.offer()
+			defer func() { w.took(n) }()
+			return w.write(part)
+		})
+	}
+	return w.write(p)
+}
+
+func (w *stallWriter) write(p []byte) (n int, err error) {
 	if err := w.arm(); err != nil {
 		return 0, err
 	}

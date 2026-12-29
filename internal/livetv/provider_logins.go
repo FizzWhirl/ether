@@ -446,6 +446,7 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 	src := e.pool
 	p := &s.loginPool
 	key := source + "\x00" + inputKey
+	recorderOf(ctx).dropLogin(key)
 	p.know(source, e)
 	for {
 		p.mu.Lock()
@@ -527,12 +528,12 @@ func (s *Service) claimLogin(ctx context.Context, src *Source, source, raw strin
 			ended = append(ended, candidate.ID)
 			continue
 		}
-		if p.resting(account, key, now) {
-			other++
-			continue
-		}
 		if slices.Contains(refusedLogins(ctx), candidate.ID) {
 			refused++
+			continue
+		}
+		if ctx.Value(lineTurnKey{}) == nil && p.resting(account, key, now) { // at its turn a full one is asked
+			other++
 			continue
 		}
 		other++
@@ -890,7 +891,7 @@ func (s *Service) roomSoon(source string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for account, pause := range p.full {
-		if pause == endedLoginPause && strings.HasPrefix(account, source+"\x00") && time.Now().Before(p.failed[account]) {
+		if pause <= endedLoginPause && strings.HasPrefix(account, source+"\x00") && time.Now().Before(p.failed[account]) {
 			return true
 		}
 	}

@@ -3,7 +3,9 @@ package livetv
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -20,8 +22,19 @@ type deviceSwitch struct {
 	callerHandover bool
 	cancel         context.CancelCauseFunc
 	previous       map[string]bool
-	yielded        atomic.Bool
-	asked          atomic.Int64 // how long providers were asked for their open connections (recheckLogin)
+	pressed        time.Time    // when the request came in
+	ending         sync.Mutex   // held while makeRoom decides for it
+	ended          atomic.Bool  // a channel or film of somebody has ended for it (makeRoom)
+	over           bool         // guarded by s.mu
+	archive        bool         // it is no channel, but a programme that is over
+	shared         *viewerPlace // it plays what its viewer is recording
+
+	// A start of an app that names no device, at its viewer's limit (lockLookAlike).
+	viewer  string
+	limit   int
+	beside  bool         // it opens beside what its viewer has left, and settles afterwards
+	promise string       // that channel or film
+	asked   atomic.Int64 // how long providers were asked for their open connections (recheckLogin)
 }
 
 func switchConflicts(oldUser int64, old core.ClientCaps, userID int64, caps core.ClientCaps) bool {
@@ -31,9 +44,14 @@ func switchConflicts(oldUser int64, old core.ClientCaps, userID int64, caps core
 
 func (s *Service) beginDeviceSwitch(ctx context.Context, userID int64, caps core.ClientCaps, id string) (context.Context, *deviceSwitch) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	tx := &deviceSwitch{s: s, id: id, userID: userID, caps: caps, callerHandover: core.LiveHandover(ctx), cancel: cancel}
-	if caps.ClientID != "" {
+	tx := &deviceSwitch{s: s, id: id, userID: userID, caps: caps, callerHandover: core.LiveHandover(ctx), cancel: cancel, pressed: core.Pressed(ctx, s.clockNow())}
+	if caps.ClientID != "" && !lookAlike(caps) {
 		s.mu.Lock()
+		if tx.lateLocked() {
+			s.mu.Unlock()
+			cancel(errDeviceSwitchSuperseded)
+			return ctx, tx
+		}
 		for oldID, old := range s.deviceSwitches {
 			if switchConflicts(old.userID, old.caps, userID, caps) {
 				old.cancel(errDeviceSwitchSuperseded)
@@ -49,16 +67,36 @@ func (s *Service) beginDeviceSwitch(ctx context.Context, userID int64, caps core
 	return context.WithValue(ctx, deviceSwitchKey{}, tx), tx
 }
 
+// lateLocked reports that this device has pressed again since, and that the later press was
+// quicker to get here. Caller holds s.mu.
+func (tx *deviceSwitch) lateLocked() bool {
+	later := func(user int64, caps core.ClientCaps, pressed time.Time) bool {
+		return pressed.After(tx.pressed) && !caps.GuidePreview && switchConflicts(user, caps, tx.userID, tx.caps)
+	}
+	for _, other := range tx.s.deviceSwitches {
+		if later(other.userID, other.caps, other.pressed) {
+			return true
+		}
+	}
+	for _, ss := range tx.s.sessions {
+		if later(ss.info.UserID, ss.caps, ss.pressed) {
+			return true
+		}
+	}
+	return false
+}
+
 func (tx *deviceSwitch) abort() {
 	tx.cancel(nil)
 	tx.s.mu.Lock()
 	delete(tx.s.deviceSwitches, tx.id)
+	tx.over = true
 	tx.s.mu.Unlock()
 }
 
 // lockAdmission holds the service lock on success so checking the device
 // generation, counting streams and inserting the session form one operation.
-func (tx *deviceSwitch) lockAdmission(ctx context.Context, u *core.User) error {
+func (tx *deviceSwitch) lockAdmission(ctx context.Context, u *core.User, c Channel) error {
 	s := tx.s
 	s.mu.Lock()
 	if err := ctx.Err(); err != nil {
@@ -66,7 +104,7 @@ func (tx *deviceSwitch) lockAdmission(ctx context.Context, u *core.User) error {
 		return err
 	}
 	var replaced []*session
-	if tx.caps.ClientID != "" {
+	if tx.caps.ClientID != "" && !lookAlike(tx.caps) {
 		tx.previous = make(map[string]bool)
 		for id, old := range s.sessions {
 			if !switchConflicts(old.info.UserID, old.caps, tx.userID, tx.caps) {
@@ -98,65 +136,61 @@ func (tx *deviceSwitch) lockAdmission(ctx context.Context, u *core.User) error {
 	if s.o.StreamLimit != nil {
 		limit = s.o.StreamLimit(u)
 	}
-	if limit > 0 && s.activeStreamCountLocked(u.ID, tx.caps.MultiviewGroup, tx.caps.ClientID, playing, tx.previous) >= limit {
+	if limit > 0 {
+		tx.shared = tx.sharedPlaceLocked(ctx, c)
+	}
+	if (limit > 0 || tx.caps.AppLimit > 0) && lookAlike(tx.caps) {
 		s.mu.Unlock()
-		if tx.yieldRecording(ctx, viewerCapacity{userID: u.ID}) {
-			s.mu.Lock()
-			if err := ctx.Err(); err != nil {
-				s.mu.Unlock()
-				return err
-			}
-			if s.activeStreamCountLocked(u.ID, tx.caps.MultiviewGroup, tx.caps.ClientID, playing, tx.previous) < limit {
-				return nil
-			}
-			s.mu.Unlock()
+		return tx.lockLookAlike(ctx, u.Username, limit, c)
+	}
+	for limit > 0 && tx.shared == nil && s.activeStreamCountLocked(u.ID, tx.caps.MultiviewGroup, tx.caps.ClientID, playing, tx.previous) >= limit {
+		s.mu.Unlock()
+		if recorderOf(ctx) != nil || !tx.idleEnds(ctx) {
+			return core.ErrStreamLimit
 		}
-		return core.ErrStreamLimit
+		playing = s.o.Playback.Sessions()
+		s.mu.Lock()
 	}
 	return nil
 }
 
+// takeShare takes the place of ss among its viewer's streams.
+func (ss *session) takeShare(limiter channelLimiter) func() error {
+	return func() error {
+		if limiter == nil {
+			return nil
+		}
+		ss.mu.Lock()
+		reserve := ss.paused.reserve
+		ss.mu.Unlock()
+		if err := reserve(); err != nil {
+			return err
+		}
+		ss.mu.Lock()
+		closed := ss.closed
+		ss.reserved = !closed
+		ss.mu.Unlock()
+		if closed {
+			ss.endGroup(limiter)
+			return core.ErrNotFound
+		}
+		return nil
+	}
+}
+
+// reserve takes the place of a start among its viewer's streams, unless it settles later.
 func (tx *deviceSwitch) reserve(ctx context.Context, admit func() error) error {
+	if tx.beside {
+		return nil
+	}
 	err := admit()
 	if !errors.Is(err, core.ErrStreamLimit) {
 		return err
 	}
-	if tx.dropPrevious(ctx, "") {
+	if tx.s.makeRoom(ctx, need{}) {
 		err = admit()
 	}
-	if errors.Is(err, core.ErrStreamLimit) && tx.yieldRecording(ctx, viewerCapacity{userID: tx.userID}) {
-		return admit()
-	}
 	return err
-}
-
-// Break before make only when the existing reservation blocks the switch.
-// Explicit handovers and tile replacements keep their old session on failure.
-func (tx *deviceSwitch) dropPrevious(ctx context.Context, account string) bool {
-	s := tx.s
-	s.mu.Lock()
-	var replaced []*session
-	if ctx.Err() == nil {
-		for id := range tx.previous {
-			old := s.sessions[id]
-			if old == nil || isHandoverLiveSession(old, tx.userID, tx.caps, tx.callerHandover) {
-				continue
-			}
-			if account != "" {
-				old.mu.Lock()
-				matches := old.holdsAccountLocked(account)
-				old.mu.Unlock()
-				if !matches {
-					continue
-				}
-			}
-			delete(s.sessions, id)
-			replaced = append(replaced, old)
-		}
-	}
-	s.mu.Unlock()
-	tx.closePrevious(replaced)
-	return len(replaced) != 0
 }
 
 func (tx *deviceSwitch) commit(ctx context.Context, ss *session, archive *catchUpSession) error {
