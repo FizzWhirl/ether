@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,16 +21,17 @@ import (
 )
 
 type dvrDatabaseWire struct {
-	listener net.Listener
-	host     string
-	mu       sync.Mutex
-	mode     string
-	active   map[net.Conn]bool
-	changed  chan struct{}
-	workers  sync.WaitGroup
+	listener   net.Listener
+	host       string
+	mu         sync.Mutex
+	mode       string
+	active     map[net.Conn]bool
+	changed    chan struct{}
+	workers    sync.WaitGroup
+	dropCommit *atomic.Bool
 }
 
-func newDVRDatabaseWire(t *testing.T, rawURL string) (*dvrDatabaseWire, string) {
+func newDVRDatabaseWire(t *testing.T, rawURL string, dropCommit ...*atomic.Bool) (*dvrDatabaseWire, string) {
 	t.Helper()
 	address, err := url.Parse(rawURL)
 	if err != nil {
@@ -39,6 +42,12 @@ func newDVRDatabaseWire(t *testing.T, rawURL string) (*dvrDatabaseWire, string) 
 		t.Fatal(err)
 	}
 	wire := &dvrDatabaseWire{listener: ln, host: address.Host, active: map[net.Conn]bool{}, changed: make(chan struct{})}
+	if len(dropCommit) != 0 {
+		wire.dropCommit = dropCommit[0]
+		query := address.Query()
+		query.Set("sslmode", "disable")
+		address.RawQuery = query.Encode()
+	}
 	wire.workers.Go(func() {
 		for {
 			conn, err := ln.Accept()
@@ -100,9 +109,44 @@ func (w *dvrDatabaseWire) serve(conn net.Conn) {
 		_, _ = io.Copy(upstream, conn)
 		_ = upstream.Close()
 	}()
-	_, _ = io.Copy(conn, upstream)
+	w.copyReplies(conn, upstream)
 	_ = conn.Close()
 	<-done
+}
+
+func (w *dvrDatabaseWire) copyReplies(client, server net.Conn) {
+	if w.dropCommit == nil {
+		_, _ = io.Copy(client, server)
+		return
+	}
+	// The backend sends CommandComplete only after processing COMMIT.
+	// Drop that reply without resending the client's command.
+	var header [5]byte
+	for {
+		if _, err := io.ReadFull(server, header[:]); err != nil {
+			return
+		}
+		size := int(binary.BigEndian.Uint32(header[1:])) - 4
+		if header[0] == 'C' && size == len("COMMIT\x00") {
+			var body [len("COMMIT\x00")]byte
+			if _, err := io.ReadFull(server, body[:]); err != nil {
+				return
+			}
+			if string(body[:]) == "COMMIT\x00" && w.dropCommit.Swap(false) {
+				return
+			}
+			if _, err := client.Write(append(header[:], body[:]...)); err != nil {
+				return
+			}
+			continue
+		}
+		if _, err := client.Write(header[:]); err != nil {
+			return
+		}
+		if _, err := io.CopyN(client, server, int64(size)); err != nil {
+			return
+		}
+	}
 }
 
 func TestDVRStandaloneDatabaseOutage(t *testing.T) {
@@ -118,11 +162,12 @@ func TestDVRStandaloneDatabaseOutage(t *testing.T) {
 	}
 	defer db.Close()
 	for i, row := range []struct {
-		name             string
-		outage           time.Duration
-		ends, reserve    bool
-		withdraw         bool
-		silent, thenDrop bool
+		name                  string
+		outage                time.Duration
+		ends, reserve, folder bool
+		recount               bool
+		withdraw              bool
+		silent, thenDrop      bool
 	}{
 		{name: "refused for 20 seconds", outage: 20 * time.Second},
 		{name: "refused for one minute", outage: time.Minute},
@@ -130,6 +175,8 @@ func TestDVRStandaloneDatabaseOutage(t *testing.T) {
 		{name: "programme ends before return", outage: 20 * time.Second, ends: true},
 		{name: "permission withdrawn after last piece", outage: 20 * time.Second, ends: true, withdraw: true},
 		{name: "disk reserve while disconnected", outage: 20 * time.Second, reserve: true},
+		{name: "recordings folder limit while disconnected", outage: 20 * time.Second, folder: true},
+		{name: "folder limit across two outages and a recount", outage: 20 * time.Second, folder: true, recount: true},
 		{name: "silent database", outage: 20 * time.Second, silent: true},
 		{name: "hang followed by refusal", outage: 20 * time.Second, silent: true, thenDrop: true},
 	} {
@@ -147,8 +194,12 @@ func TestDVRStandaloneDatabaseOutage(t *testing.T) {
 			reserveAt := cut.Add(6 * time.Second)
 			owner := &core.User{ID: 1, IsOwner: !row.withdraw}
 			availability := store.NewAvailability(now)
+			settings := DVRSettings{Dir: dir}
+			if row.folder {
+				settings.MaxBytes = 35 << 20
+			}
 			s := testService(t, Options{DB: db, Now: now, Database: availability, WorkAllowed: func() bool { return false },
-				DVR: func() DVRSettings { return DVRSettings{Dir: dir} }, InputUser: func(context.Context) (*core.User, error) { return owner, nil }})
+				DVR: func() DVRSettings { return settings }, InputUser: func(context.Context) (*core.User, error) { return owner, nil }})
 			if row.withdraw {
 				if err := s.SavePolicy(ctx, Policy{UserID: owner.ID, Record: true}); err != nil {
 					t.Fatal(err)
@@ -187,7 +238,13 @@ func TestDVRStandaloneDatabaseOutage(t *testing.T) {
 			}
 			tl := newOwnedTimeline("dvr outage fixture", s.logger(), now, 0, nil)
 			tl.target, tl.lastPDT = 2*time.Second, start
-			piece := func(n int) string { return fmt.Sprintf("piece-%03d|", n) }
+			piece := func(n int) string {
+				label := fmt.Sprintf("piece-%03d|", n)
+				if row.folder {
+					label += strings.Repeat("x", (3<<20)-len(label))
+				}
+				return label
+			}
 			numPieces := int(end.Sub(start) / (2 * time.Second))
 			next := 0
 			publish := func() {
@@ -207,7 +264,7 @@ func TestDVRStandaloneDatabaseOutage(t *testing.T) {
 				s.mu.Unlock()
 				return ss.info, nil
 			}
-			lost, recovered := false, false
+			lost, recovered, recounted := false, false, false
 			var held *time.Timer
 			defer func() {
 				if held != nil {
@@ -233,6 +290,21 @@ func TestDVRStandaloneDatabaseOutage(t *testing.T) {
 					}
 					lost = true
 				}
+				if row.recount && lost && !recounted && !now().Before(start.Add(22*time.Second)) {
+					wire.switchTo("")
+					availability.OK()
+					totals, totalsErr := s.recorder.store.Totals(ctx, 0)
+					s.recorder.storageMu.Lock()
+					space, err := s.recorder.cleanStorage(ctx, 0)
+					s.recorder.storageMu.Unlock()
+					if totalsErr != nil || totals.Bytes != 6<<20 || err != nil || space.Used != 33<<20 || !r.offline.Load() {
+						t.Errorf("recount lost uncheckpointed media: database %d, budget %d, errors %v and %v",
+							totals.Bytes, space.Used, totalsErr, err)
+					}
+					wire.switchTo("refused")
+					availability.Fail(errors.New("connection refused after recount"))
+					recounted = true
+				}
 				if lost && !recovered && !now().Before(returnTime) {
 					wire.switchTo("")
 					if row.withdraw {
@@ -257,18 +329,34 @@ func TestDVRStandaloneDatabaseOutage(t *testing.T) {
 				}
 			}
 			r.run(ctx)
+			if row.recount && !recounted {
+				t.Fatal("storage was never recounted before the next cut")
+			}
 			wire.switchTo("")
 			availability.OK()
 			rec, err := s.recorder.store.RecordingForJob(ctx, job.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer func() {
+				if err := s.recorder.store.DeleteRecording(ctx, rec.ID); err != nil {
+					t.Error(err)
+				}
+			}()
 			got, _ := os.ReadFile(rec.Path)
 			expected := numPieces
 			status := dvr.JobCompleted
 			if row.reserve {
 				status = dvr.JobPartial
 				expected = int(reserveAt.Sub(start) / (2 * time.Second))
+			}
+			if row.folder {
+				status = dvr.JobPartial
+				expected = 11
+				job, err := s.recorder.store.Job(ctx, job.ID)
+				if err != nil || job.Reason != "the recordings folder is full" {
+					t.Errorf("recordings folder limit: job reason %q, err %v", job.Reason, err)
+				}
 			}
 			if row.withdraw {
 				status = dvr.JobPartial
@@ -282,8 +370,8 @@ func TestDVRStandaloneDatabaseOutage(t *testing.T) {
 				want.WriteString(piece(n))
 			}
 			if rec.Status != status || string(got) != want.String() || rec.SizeBytes != int64(want.Len()) || tunes != 1 {
-				t.Errorf("status %s, checkpoint %d, %d tunes and %q, want %s, %d bytes once in one tune",
-					rec.Status, rec.SizeBytes, tunes, got, status, want.Len())
+				t.Errorf("status %s, checkpoint %d, %d tunes and %d file bytes, want %s, %d source bytes once in one tune",
+					rec.Status, rec.SizeBytes, tunes, len(got), status, want.Len())
 			}
 		})
 	}

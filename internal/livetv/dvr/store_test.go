@@ -14,6 +14,27 @@ import (
 
 type fakeGuide map[int64][]Programme
 
+func TestRecordingFolderUsageReturnsUnfinishedCheckpoints(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	st := NewStore(db, time.Now)
+	for _, rec := range []Recording{
+		{ID: "older", UserID: 1, JobID: "older", Status: JobCompleted, Path: "older.ts", SizeBytes: 100},
+		{ID: "open", UserID: 1, JobID: "open", Status: JobRecording, Path: "open.ts", SizeBytes: 36},
+	} {
+		if err := st.SaveRecording(ctx, &rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_dvr_removals(id,path,size_bytes,retry_ms) VALUES('removal','old.ts',7,0)`); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := st.FolderUsage(ctx)
+	if err != nil || usage.Bytes != 143 || !slices.Equal(usage.Current, []RecordingFileSize{{Path: "open.ts", Bytes: 36}}) {
+		t.Fatalf("folder usage: %+v, %v", usage, err)
+	}
+}
+
 func (g fakeGuide) DVRGuide(_ context.Context, userID int64, from, until time.Time) ([]Programme, error) {
 	if ps, ok := g[userID]; ok {
 		return ps, nil
