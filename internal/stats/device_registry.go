@@ -61,24 +61,57 @@ type deviceRegistry struct {
 func newDeviceRegistry(db *sql.DB, log *slog.Logger) *deviceRegistry {
 	return &deviceRegistry{db: db, log: log, requests: make(chan deviceRequest, 64), observed: make(chan func(), 64), observerDone: make(chan struct{}), stop: make(chan struct{}), done: make(chan struct{})}
 }
-func (r *deviceRegistry) load(ctx context.Context) ([]Device, error) {
+func (r *deviceRegistry) load(ctx context.Context) ([]Device, map[int64]int64, error) {
 	if err := r.seedHistory(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT id,client_identifier,name,platform,created_at FROM stats_device_registry ORDER BY id LIMIT ?`, maxDevices)
+	rows, err := r.db.QueryContext(ctx, `SELECT id,client_identifier,name,platform,created_at,`+deviceSeen+` AS seen FROM stats_device_registry
+ORDER BY CASE WHEN id=1 THEN 0 ELSE 1 END,seen DESC,id DESC LIMIT ?`, maxDevices)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	var devices []Device
+	seen := map[int64]int64{}
 	for rows.Next() {
 		var d Device
-		if err = rows.Scan(&d.ID, &d.ClientIdentifier, &d.Name, &d.Platform, &d.CreatedAt); err != nil {
-			return nil, err
+		var at int64
+		if err = rows.Scan(&d.ID, &d.ClientIdentifier, &d.Name, &d.Platform, &d.CreatedAt, &at); err != nil {
+			return nil, nil, err
 		}
 		devices = append(devices, d)
+		seen[d.ID] = at
 	}
-	return devices, rows.Err()
+	return devices, seen, rows.Err()
+}
+
+// deviceSeen is when a device was last heard of. One that hasn't played yet is as old as
+// its number.
+const deviceSeen = `CASE WHEN last_seen>created_at THEN last_seen ELSE created_at END`
+
+// dropOldPlayers takes the entries that oldPlayer names out of the table.
+func (r *deviceRegistry) dropOldPlayers(ctx context.Context) error {
+	rows, err := r.db.QueryContext(ctx, `SELECT id,client_identifier FROM stats_device_registry WHERE client_identifier LIKE '%xtream-%' ORDER BY id LIMIT ?`, maxDevices)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []any
+	for rows.Next() {
+		var id int64
+		var client string
+		if err := rows.Scan(&id, &client); err != nil {
+			return err
+		}
+		if oldPlayer.MatchString(client) {
+			ids = append(ids, id)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(ids) == 0 {
+		return err
+	}
+	_, err = r.db.ExecContext(ctx, `DELETE FROM stats_device_registry WHERE id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, ids...)
+	return err
 }
 
 // reserveLocalIDs reserves the whole bounded local registry before the app
@@ -99,6 +132,10 @@ func (r *deviceRegistry) queueLocalWrites() {
 		Name:     "playback device registry", Logger: r.log, Cap: maxDevices, Timeout: time.Second,
 		MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
 		Apply: func(ctx context.Context, _ int64, device Device) error {
+			if device.ClientIdentifier == "" && device.ID != 1 { // it gave its place to another
+				_, err := r.db.ExecContext(ctx, `DELETE FROM stats_device_registry WHERE id=?`, device.ID)
+				return err
+			}
 			_, err := r.db.ExecContext(ctx, `INSERT INTO stats_device_registry(id,client_identifier,name,platform,created_at)
 VALUES(?,?,?,?,?) ON CONFLICT(client_identifier) DO UPDATE SET name=excluded.name,platform=excluded.platform,
 created_at=CASE WHEN stats_device_registry.created_at=0 THEN excluded.created_at ELSE stats_device_registry.created_at END`,
@@ -317,13 +354,23 @@ func (r *deviceRegistry) apply(batch []deviceRequest) {
 				// but a number acknowledged to a caller is never returned to the allocator.
 				var id int64
 				err = tx.QueryRowContext(requestCtx, `UPDATE stats_device_registry_counter SET next_id=next_id+1 WHERE id=1 RETURNING next_id-1`).Scan(&id)
-				if err == nil {
+				for err == nil {
 					err = tx.QueryRowContext(requestCtx, `INSERT INTO stats_device_registry(id,client_identifier,name,platform,created_at) SELECT ?,?,?,?,?
 WHERE EXISTS (SELECT 1 FROM stats_device_registry WHERE client_identifier=?)
    OR (SELECT COUNT(*) FROM stats_device_registry) < ?
 ON CONFLICT(client_identifier) DO UPDATE SET name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE stats_device_registry.name END,platform=CASE WHEN excluded.platform<>'' THEN excluded.platform ELSE stats_device_registry.platform END RETURNING id,client_identifier,name,platform,created_at`, id, d.ClientIdentifier, d.Name, d.Platform, d.CreatedAt, d.ClientIdentifier, maxDevices).Scan(&d.ID, &d.ClientIdentifier, &d.Name, &d.Platform, &d.CreatedAt)
-					if errors.Is(err, sql.ErrNoRows) {
-						d, err = Device{ID: 1}, nil
+					if !errors.Is(err, sql.ErrNoRows) {
+						break
+					}
+					// Full: the one not seen for longest gives its place, never one that plays.
+					var gone sql.Result
+					if gone, err = tx.ExecContext(requestCtx, `DELETE FROM stats_device_registry WHERE id=(SELECT r.id FROM stats_device_registry r WHERE r.id<>1
+ AND NOT EXISTS (SELECT 1 FROM stats_plays p WHERE p.id=r.latest_play_id AND p.ended=0) ORDER BY `+deviceSeen+`,r.id LIMIT 1)`); err != nil {
+						break
+					}
+					if n, _ := gone.RowsAffected(); n == 0 {
+						d = Device{ID: 1}
+						break
 					}
 				}
 			} else {

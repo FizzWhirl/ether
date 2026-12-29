@@ -73,7 +73,7 @@ func TestDeviceRegistrySeedsHistoricalHighWater(t *testing.T) {
 	for _, statement := range []string{
 		`CREATE TABLE stats_device_registry_counter(id INTEGER PRIMARY KEY,next_id INTEGER NOT NULL)`,
 		`INSERT INTO stats_device_registry_counter VALUES(1,2)`,
-		`CREATE TABLE stats_device_registry(id INTEGER PRIMARY KEY,client_identifier TEXT UNIQUE,name TEXT,platform TEXT,created_at INTEGER)`,
+		`CREATE TABLE stats_device_registry(id INTEGER PRIMARY KEY,client_identifier TEXT UNIQUE,name TEXT,platform TEXT,created_at INTEGER,last_seen INTEGER DEFAULT 0)`,
 		`CREATE TABLE state_history(device_id INTEGER NOT NULL)`,
 		`INSERT INTO state_history VALUES(83),(7)`,
 	} {
@@ -83,7 +83,7 @@ func TestDeviceRegistrySeedsHistoricalHighWater(t *testing.T) {
 	}
 	r := newDeviceRegistry(db, slog.Default())
 	defer r.close(context.Background())
-	if _, err = r.load(t.Context()); err != nil {
+	if _, _, err = r.load(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	dev, err := r.allocate(t.Context(), Device{ClientIdentifier: "new", CreatedAt: time.Now().Unix()})
@@ -138,18 +138,24 @@ func TestDeviceRegistryCapsLegacyRowsAndNewAllocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE stats_device_registry_counter SET next_id=?`, maxDevices+2); err != nil {
+		t.Fatal(err)
+	}
 	svc := New(db, Options{})
 	defer svc.Close(context.Background())
 	if got := len(svc.Dashboard().Devices()); got != maxDevices {
 		t.Fatalf("reloaded %d devices, want %d", got, maxDevices)
 	}
-	if got := svc.Dashboard().SeeDevice("unknown", "", ""); got.ID != 1 {
-		t.Fatalf("overflow client received ID %d", got.ID)
+	if got := svc.Dashboard().SeeDevice("unknown", "", ""); got.ID <= maxDevices || len(svc.Dashboard().Devices()) != maxDevices {
+		t.Fatalf("overflow client received ID %d of %d", got.ID, len(svc.Dashboard().Devices()))
 	}
-	// A second registry may have stale in-memory capacity. Its allocator
-	// must also refuse to create a durable row.
-	if got, err := svc.dash.registry.allocate(t.Context(), Device{ClientIdentifier: "unknown"}); err != nil || got.ID != 1 {
-		t.Fatalf("registry allocation = %v, %v, want anonymous", got, err)
+	// A second registry may have stale in-memory capacity. The table stays at its size.
+	if _, err := svc.dash.registry.allocate(t.Context(), Device{ClientIdentifier: "another"}); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM stats_device_registry`).Scan(&rows); err != nil || rows != maxDevices {
+		t.Fatalf("%d rows, %v", rows, err)
 	}
 }
 
@@ -171,7 +177,7 @@ func TestDeviceRegistryWorkerKeepsAllocationQueryStats(t *testing.T) {
 
 func TestDeviceRegistryBatchKeepsEachAllocationWithItsCaller(t *testing.T) {
 	r := newDeviceRegistry(store.OpenTest(t), slog.Default())
-	if _, err := r.load(t.Context()); err != nil {
+	if _, _, err := r.load(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	first, firstStats := store.WithQueryStats(t.Context())
