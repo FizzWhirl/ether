@@ -52,6 +52,8 @@ const (
 	// tsNoPicture is how long a new connection may go on without the start of a
 	// picture before it is entered with its sound.
 	tsNoPicture = time.Second
+	// tsPause is how long a provider sends nothing before its clock may have jumped.
+	tsPause = time.Second
 	// tsEnded is how long a stream is silent while others arrive before a
 	// reconnect forgets its times. Half a wrap away, past is future.
 	tsEnded      = 10 * time.Second
@@ -87,6 +89,7 @@ type tsSplicer struct {
 	held    []tsHeld      // packets since the last video frame start, not yet committed
 	heldFor time.Duration // how long the first of them has waited
 	pieceAt time.Duration // heldFor at the picture's last piece
+	paused  bool          // nothing came for a while: what comes next can lie behind a hole
 	fedAt   time.Time
 	// loose: the last picture went on without the start of the next one, so it
 	// may be cut short. Nothing is held until the next one starts, and a new
@@ -265,6 +268,7 @@ func (s *tsSplicer) arrive(now time.Time) {
 		if s.seeking {
 			s.noPicture += step
 		}
+		s.paused = s.paused || now.Sub(s.fedAt) >= tsPause
 	}
 	s.fedAt = now
 }
@@ -348,6 +352,12 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 			s.loose = true
 		}
 	}
+	take := func(pkt []byte) {
+		if s.paused && !s.seeking {
+			s.closeHole(pkt, commit)
+		}
+		s.packet(pkt, queue)
+	}
 	data := p
 	if len(s.pend) > 0 {
 		need := tsPacket - len(s.pend)
@@ -359,7 +369,7 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 		pkt := s.pend
 		data = p[need:]
 		if pkt[0] == 0x47 {
-			s.packet(pkt, queue)
+			take(pkt)
 		} else {
 			s.synced = false
 		}
@@ -383,7 +393,7 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 			s.pend = append(s.pend[:0], data...)
 			break
 		}
-		s.packet(data[:tsPacket], queue)
+		take(data[:tsPacket])
 		data = data[tsPacket:]
 	}
 	return out, marks
@@ -464,7 +474,7 @@ func (s *tsSplicer) packet(in []byte, queue func([]byte, bool)) {
 			return
 		}
 	}
-	if s.epoch > 0 && s.tsOff != 0 {
+	if s.tsOff != 0 {
 		s.shift(pkt, pl)
 	}
 	if s.pesPIDs[id] && !s.monotonic(pkt, pl, id, pusi) {
@@ -552,6 +562,43 @@ func (s *tsSplicer) seek(pkt []byte, pl, id int, pusi, key bool, queue func([]by
 		queue(append([]byte(nil), psi...), false)
 	}
 	return true
+}
+
+// closeHole goes on where the timeline ended when a provider that sent nothing for a while
+// comes back without what it left out. Its clock has jumped over that, and a reader would
+// wait for it a second time: the piece that spans the jump is as long as the silence was.
+// Sound and picture have both jumped, so the first of them that comes tells how far.
+func (s *tsSplicer) closeHole(pkt []byte, commit func()) {
+	id, pl := pid(pkt), payloadAt(pkt)
+	if pkt[1]&0x40 == 0 || !s.pesPIDs[id] || id != s.lastVideo && !s.soundPIDs[id] {
+		return
+	}
+	pts, dts := pesTimes(pkt, pl)
+	if dts < 0 {
+		dts = pts
+	}
+	if dts < 0 {
+		return
+	}
+	s.paused = false
+	jumps := func() (int64, bool) {
+		last, ok := s.lastDTS[id]
+		d := (readTS(pkt[dts:]) + s.tsOff - last + tsWrap) % tsWrap
+		return d, ok && d > tsClockHz && d < tsWrap/2
+	}
+	if _, ok := jumps(); !ok {
+		return
+	}
+	commit() // what came before the silence keeps its times
+	d, ok := jumps()
+	if !ok {
+		return
+	}
+	s.tsOff = ((s.tsOff+s.stepOf(id)-d)%tsWrap + tsWrap) % tsWrap
+	s.guard = map[int]int64{}
+	for p, v := range s.lastDTS {
+		s.guard[p] = (v + s.stepOf(p)) % tsWrap
+	}
 }
 
 // samePrint compares a packet's payload with a recorded fingerprint;

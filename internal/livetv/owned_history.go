@@ -13,8 +13,8 @@ import (
 )
 
 // What a source's history tells the owner, how long a copy's pieces are, and the
-// mid-session hand-off of a Direct relay to Steady. The history converts no start:
-// every start copies what the viewer can take, and what breaks in it converts it.
+// mid-session hand-off of a Direct relay to Steady. Every start copies what the viewer can
+// take, and what breaks in it converts it. Only unsound_source.go converts a start.
 
 const (
 	// historyDamagePerHour is the damage rate at which source reports speak of damage.

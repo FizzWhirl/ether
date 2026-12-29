@@ -1264,7 +1264,7 @@ func (p *providerBroadcastPlanner) startPlanner(parent context.Context) {
 		p.ladder = newSteadyLadder()
 	}
 	var workers sync.WaitGroup
-	workers.Add(2)
+	workers.Add(3)
 	go func() {
 		defer workers.Done()
 		for {
@@ -1290,6 +1290,7 @@ func (p *providerBroadcastPlanner) startPlanner(parent context.Context) {
 		}
 	}()
 	go func() { defer workers.Done(); p.watchStandby(ctx) }()
+	go func() { defer workers.Done(); p.watchSilences(ctx) }()
 	go func() { workers.Wait(); close(p.guideDone) }()
 }
 

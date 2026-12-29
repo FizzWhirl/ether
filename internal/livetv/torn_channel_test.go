@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,8 +69,8 @@ func tornProvider(t *testing.T, args ...string) (*httptest.Server, *providerLine
 }
 
 // A channel whose picture is damaged for good begins as a copy and changes to the encoder
-// while it runs, for a viewer of MP4 pieces as well, at the second and third start as at
-// the first. Where no encoder is free, the copy
+// while it runs, for a viewer of MP4 pieces as well. After two such starts the next one is
+// converted from the beginning, for a day. Where no encoder is free, the copy plays, and
 // plays on undisturbed, over the same line.
 func TestATornChannelIsConvertedWhileItRuns(t *testing.T) {
 	hevc := []string{"-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "keyint=50:min-keyint=50:scenecut=0:repeat-headers=1:log-level=none", "-b:v", "2M"}
@@ -97,7 +98,8 @@ func TestATornChannelIsConvertedWhileItRuns(t *testing.T) {
 				release = sync.OnceFunc(busy.Release)
 				defer release()
 			}
-			s := testService(t, Options{HTTPClient: up.Client(), Transcoder: m})
+			var later atomic.Int64
+			s := testService(t, Options{HTTPClient: up.Client(), Transcoder: m, Now: func() time.Time { return time.Now().Add(time.Duration(later.Load())) }})
 			c, err := s.SaveChannel(t.Context(), Channel{Name: "One", Number: "1", Kind: "iptv", Enabled: true, StreamURL: up.URL + "/one.ts"})
 			if err != nil {
 				t.Fatal(err)
@@ -106,7 +108,7 @@ func TestATornChannelIsConvertedWhileItRuns(t *testing.T) {
 				t.Fatal(err)
 			}
 			u := &core.User{ID: 1, IsOwner: true}
-			start := func() (*relayProducer, func() (bool, int), func()) {
+			start := func(copies bool) (*relayProducer, func() (bool, int), func()) {
 				t.Helper()
 				info, err := s.Tune(t.Context(), u, c.ID, core.ClientCaps{ClientID: "tv", Protocol: "vela", VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac"}, HLSContainers: []string{tc.container}})
 				if err != nil {
@@ -117,8 +119,14 @@ func TestATornChannelIsConvertedWhileItRuns(t *testing.T) {
 					t.Fatal(err)
 				}
 				ss.mu.Lock()
-				lease := ss.owned
+				lease, shared := ss.owned, ss.broadcast
 				ss.mu.Unlock()
+				if !copies {
+					if shared == nil {
+						t.Fatal("after two torn starts the channel does not start on the shared encoder")
+					}
+					return nil, nil, func() { s.Stop(context.Background(), info.ID, u) }
+				}
 				if lease == nil || lease.relay == nil {
 					t.Fatal("the channel does not start as a copy")
 				}
@@ -133,7 +141,7 @@ func TestATornChannelIsConvertedWhileItRuns(t *testing.T) {
 				container := p.dec.Container
 				p.mu.Unlock()
 				if want := map[string]string{"fmp4": transcode.ContainerFMP4, "mpegts": transcode.ContainerMPEGTS}[tc.container]; !copied || container != want {
-					t.Fatalf("starts copied %t, in %s", copied, container)
+					t.Fatalf("starts copied %t in %s", copied, container)
 				}
 				return p, state, func() { s.Stop(context.Background(), info.ID, u) }
 			}
@@ -146,17 +154,31 @@ func TestATornChannelIsConvertedWhileItRuns(t *testing.T) {
 				}
 			}
 			if !tc.full {
-				for i := range 3 {
-					_, state, stop := start()
+				for i := range 2 {
+					_, state, stop := start(true)
 					began := time.Now()
 					until("the broken picture is copied on", func() bool { copied, _ := state(); return !copied })
 					t.Logf("start %d: converted %.1f s after the answer", i+1, time.Since(began).Seconds())
 					stop()
-					until("the damage is not in the history", func() bool { h, _ := s.sourceHistory(c.ID, c.StreamSources[0]); return h.DamageEvents > 0 })
+					if h, _ := s.sourceHistory(c.ID, c.StreamSources[0]); len(h.Unsound.Torn) != i+1 {
+						t.Fatalf("%d torn starts are remembered after %d", len(h.Unsound.Torn), i+1)
+					}
 				}
+				_, _, stop := start(false)
+				stop()
+				busy, err := m.ReserveChannelEncoder(t.Context(), transcode.ChannelWork{Codec: "h264", Height: 720, FPSNum: 25, FPSDen: 1}, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, stop = start(true)
+				stop()
+				busy.Release()
+				later.Store(int64(unsoundFor))
+				_, _, stop = start(true)
+				stop()
 				return
 			}
-			p, state, stop := start()
+			p, state, stop := start(true)
 			defer stop()
 			opened := lines.Load()
 			_, before := state()
@@ -182,4 +204,21 @@ func TestATornChannelIsConvertedWhileItRuns(t *testing.T) {
 			until("it is not converted although an encoder is free", func() bool { copied, _ := state(); return !copied })
 		})
 	}
+}
+
+// Large pictures at the start of a channel put its first sound behind what a first look at
+// it reads. A converted start looks further the second time instead of giving up.
+func TestAConvertedStartFindsALateSound(t *testing.T) {
+	up, _ := tornProvider(t, "-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-sc_threshold", "0", "-b:v", "2M")
+	s := testService(t, Options{HTTPClient: up.Client(), Transcoder: oneEncoder(t)})
+	c, err := s.SaveChannel(t.Context(), Channel{Name: "One", Number: "1", Kind: "iptv", Enabled: true, Transcode: true, Screens: &ChannelScreens{NoSignal: "error"}, StreamURL: up.URL + "/one.ts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &core.User{ID: 1, IsOwner: true}
+	info, err := s.Tune(t.Context(), u, c.ID, core.ClientCaps{ClientID: "tv", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, HLSContainers: []string{"mpegts"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Stop(context.Background(), info.ID, u)
 }
