@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/go-chi/chi/v5/middleware"
 )
 
 var playlistURIAttribute = regexp.MustCompile(`([:,]URI=")([^"]*)"`)
@@ -39,6 +41,20 @@ func (i *instance) serveSessionMedia(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) serveHLSPlaylist(w http.ResponseWriter, r *http.Request, rewrite func(string) string) {
+	// Both the scoped URLs and the app's aliases reach this point. Only
+	// successful media GETs count towards deferring the next queue probes.
+	if i.anon != nil && r.Method == http.MethodGet {
+		parts := strings.SplitN(r.URL.Path, "/", 6)
+		if len(parts) == 6 && playbackResource(parts[5]) {
+			read := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+			w = read
+			defer func() {
+				if read.Status() >= 200 && read.Status() < 300 && read.BytesWritten() > 0 {
+					i.anon.noteRead(i.peerAddr(r), parts[3])
+				}
+			}()
+		}
+	}
 	if i.protocol == "emby" {
 		i.embyMediaHeaders(w, r)
 	}
@@ -62,6 +78,17 @@ func (i *instance) serveHLSPlaylist(w http.ResponseWriter, r *http.Request, rewr
 	}
 	w.WriteHeader(playlist.status)
 	_, _ = playlist.body.WriteTo(w)
+}
+
+func playbackResource(resource string) bool {
+	if strings.HasPrefix(resource, "text-") || strings.HasPrefix(resource, "trickplay/") {
+		return false
+	}
+	switch path.Base(resource) {
+	case "master.m3u8", "index.m3u8":
+		return true
+	}
+	return strings.HasSuffix(resource, ".ts") || strings.HasSuffix(resource, ".m4s")
 }
 
 func localPlaylistTarget(raw string, base *url.URL, scope string) *url.URL {
