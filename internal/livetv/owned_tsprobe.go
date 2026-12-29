@@ -140,35 +140,8 @@ type tsStream struct {
 // minus first presentation time plus one frame (the smallest gap between
 // pictures). ok is false without enough video timestamps.
 func tsVideoSpan(b []byte) (time.Duration, bool) {
-	if !isTS(b) {
-		return 0, false
-	}
-	pmtPID, videoPID := -1, -1
 	var pts []uint64
-	for off := 0; off+tsPacket <= len(b); off += tsPacket {
-		p := b[off : off+tsPacket]
-		if p[0] != 0x47 || p[1]&0x40 == 0 {
-			continue
-		}
-		pid := int(p[1]&0x1f)<<8 | int(p[2])
-		payload := tsPayload(p)
-		if payload == nil {
-			continue
-		}
-		switch {
-		case pid == 0 && pmtPID < 0:
-			pmtPID = ownedParsePAT(payload)
-		case pid == pmtPID && videoPID < 0:
-			for spid, st := range ownedParsePMT(payload) {
-				if st.kind == "video" {
-					videoPID = int(spid)
-				}
-			}
-		case pid == videoPID && len(payload) >= 14 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 && payload[7]&0x80 != 0:
-			t := payload[9:14]
-			pts = append(pts, uint64(t[0]>>1&7)<<30|uint64(t[1])<<22|uint64(t[2]>>1)<<15|uint64(t[3])<<7|uint64(t[4]>>1))
-		}
-	}
+	visitTSMediaTimes(b, "video", func(pts90, _ int64) { pts = append(pts, uint64(pts90)) })
 	if len(pts) < 2 {
 		return 0, false
 	}
@@ -184,6 +157,43 @@ func tsVideoSpan(b []byte) (time.Duration, bool) {
 		return 0, false
 	}
 	return time.Duration(span) * time.Second / 90000, true
+}
+
+// visitTSMediaTimes reports presentation and decode timestamps in packet order
+// for the first PID of the requested kind.
+func visitTSMediaTimes(b []byte, kind string, visit func(pts, dts int64)) {
+	if !isTS(b) {
+		return
+	}
+	pmtPID, mediaPID := -1, -1
+	for off := 0; off+tsPacket <= len(b); off += tsPacket {
+		p := b[off : off+tsPacket]
+		if p[0] != 0x47 || p[1]&0x40 == 0 {
+			continue
+		}
+		pid := int(p[1]&0x1f)<<8 | int(p[2])
+		payload := tsPayload(p)
+		if payload == nil {
+			continue
+		}
+		switch {
+		case pid == 0 && pmtPID < 0:
+			pmtPID = ownedParsePAT(payload)
+		case pid == pmtPID && mediaPID < 0:
+			for spid, st := range ownedParsePMT(payload) {
+				if st.kind == kind && (mediaPID < 0 || int(spid) < mediaPID) {
+					mediaPID = int(spid)
+				}
+			}
+		case pid == mediaPID && len(payload) >= 14 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 && payload[7]&0x80 != 0:
+			pts := readPESTime(payload[9:14])
+			dts := pts
+			if payload[7]>>6 == 3 && len(payload) >= 19 {
+				dts = readPESTime(payload[14:19])
+			}
+			visit(pts, dts)
+		}
+	}
 }
 
 // inspectTS reads the stream set and per-stream parameters of one segment.
@@ -334,7 +344,7 @@ func ownedParsePAT(payload []byte) int {
 }
 
 // ownedPSISection returns a complete PSI section of the given table that starts in
-// this packet, without its CRC, or nil.
+// this packet, including its CRC, or nil.
 func ownedPSISection(payload []byte, table byte) []byte {
 	if len(payload) < 1 {
 		return nil
@@ -750,10 +760,14 @@ func ac3Params(es []byte) (int, int) {
 }
 
 // shiftTS rewrites PCR, PTS and DTS by delta (90 kHz) and renumbers
-// continuity counters from cc, so repeated slate bytes form one continuous
-// transport stream. It returns a new slice.
+// continuity counters from cc when supplied. It returns a new slice.
 func shiftTS(src []byte, delta int64, cc map[uint16]byte) []byte {
 	b := append([]byte(nil), src...)
+	shiftTSPackets(b, delta, cc)
+	return b
+}
+
+func shiftTSPackets(b []byte, delta int64, cc map[uint16]byte) {
 	for off := 0; off+tsPacket <= len(b); off += tsPacket {
 		p := b[off : off+tsPacket]
 		if p[0] != 0x47 {
@@ -761,22 +775,25 @@ func shiftTS(src []byte, delta int64, cc map[uint16]byte) []byte {
 		}
 		pid := uint16(p[1]&0x1f)<<8 | uint16(p[2])
 		afc := (p[3] >> 4) & 3
-		if afc&1 != 0 && pid != 0x1fff {
+		if cc != nil && pid != 0x1fff {
 			next, seen := cc[pid]
-			if seen {
-				next = (next + 1) & 0xf
-			} else {
-				next = p[3] & 0xf
+			if afc&1 != 0 {
+				if seen {
+					next = (next + 1) & 0xf
+				} else {
+					next = p[3] & 0xf
+				}
+				cc[pid] = next
+				p[3] = p[3]&0xf0 | next
+			} else if afc == 2 && seen {
+				p[3] = p[3]&0xf0 | next
 			}
-			cc[pid] = next
-			p[3] = p[3]&0xf0 | next
 		}
 		off4 := 4
 		if afc&2 != 0 {
 			n := int(p[4])
-			if n > 0 && 5+n <= tsPacket && p[5]&0x10 != 0 && n >= 7 {
-				base := uint64(p[6])<<25 | uint64(p[7])<<17 | uint64(p[8])<<9 | uint64(p[9])<<1 | uint64(p[10])>>7
-				base = (base + uint64(delta)) & (1<<33 - 1)
+			if base, ok := readTSPCR(p); ok {
+				base = (base + delta) & (tsClockWrap - 1)
 				p[6], p[7], p[8], p[9] = byte(base>>25), byte(base>>17), byte(base>>9), byte(base>>1)
 				p[10] = p[10]&0x7f | byte(base&1)<<7
 			}
@@ -797,12 +814,23 @@ func shiftTS(src []byte, delta int64, cc map[uint16]byte) []byte {
 			shiftPESTime(pes[14:19], delta)
 		}
 	}
-	return b
+}
+
+const tsClockWrap = 1 << 33
+
+func readTSPCR(p []byte) (int64, bool) {
+	if p[3]&0x20 == 0 || p[4] < 7 || int(p[4])+5 > len(p) || p[5]&0x10 == 0 {
+		return 0, false
+	}
+	return int64(p[6])<<25 | int64(p[7])<<17 | int64(p[8])<<9 | int64(p[9])<<1 | int64(p[10])>>7, true
+}
+
+func readPESTime(t []byte) int64 {
+	return int64(t[0]>>1&7)<<30 | int64(t[1])<<22 | int64(t[2]>>1)<<15 | int64(t[3])<<7 | int64(t[4]>>1)
 }
 
 func shiftPESTime(t []byte, delta int64) {
-	v := uint64(t[0]>>1&7)<<30 | uint64(t[1])<<22 | uint64(t[2]>>1)<<15 | uint64(t[3])<<7 | uint64(t[4]>>1)
-	v = (v + uint64(delta)) & (1<<33 - 1)
+	v := (readPESTime(t) + delta) & (tsClockWrap - 1)
 	t[0] = t[0]&0xf1 | byte(v>>29)&0x0e
 	t[1] = byte(v >> 22)
 	t[2] = byte(v>>14) | 1
