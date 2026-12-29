@@ -142,15 +142,25 @@ func (x *anonIndex) touchDevice(peer netip.Addr, viewerID int64, deviceID string
 	}
 }
 
-// touch extends the window of the entry a stream was just served from.
-func (x *anonIndex) touch(peer netip.Addr, item frontend.RatingKey, seq uint64) {
+// A scoped media read can arrive without the viewer's sign-in. Match
+// the broker session and peer, never a device supplied on the media URL.
+func (x *anonIndex) noteRead(peer netip.Addr, session string) {
+	if !peer.IsValid() || session == "" {
+		return
+	}
 	now := time.Now()
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	for idx, e := range x.entries[anonKey{peer: peer, item: item}] {
-		if e.seq == seq && e.expires.After(now) {
-			x.entries[anonKey{peer: peer, item: item}][idx].expires = now.Add(anonSessionTTL)
-			x.entries[anonKey{peer: peer, item: item}][idx].served = now
+	for key, list := range x.entries {
+		if key.peer != peer {
+			continue
+		}
+		for idx, e := range list {
+			if e.sessionID == session && !e.superseded && e.expires.After(now) {
+				list[idx].expires = now.Add(anonSessionTTL)
+				list[idx].served = now
+				return
+			}
 		}
 	}
 }
@@ -430,7 +440,11 @@ func (i *instance) reopenAnonymous(r *http.Request, peer netip.Addr, key fronten
 	// As PlaybackInfo does: the direct file is served, and the session
 	// listed, only once its stream has started.
 	access := frontend.SessionAccess{Viewer: &viewer, Device: entry.device, Protocol: i.protocol}
-	if _, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: frontend.StreamDirect, Position: request.Intent.Position}); err != nil {
+	format := frontend.StreamDirect
+	if plan.HLS && !plan.DirectPlay {
+		format = frontend.StreamHLS
+	}
+	if _, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: format, Position: request.Intent.Position}); err != nil {
 		_ = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
 			return i.host.Sessions.Stop(ctx, access, session.ID)
 		})
@@ -489,21 +503,20 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 			return false
 		}
 	}
+	r = r.WithContext(context.WithValue(r.Context(), verifiedDeviceKey{}, entry.device))
+	viewer := entry.viewer
+	if _, ok := i.authorizePlaybackItem(r, &viewer, key); !ok {
+		http.NotFound(w, r)
+		return true
+	}
 	access, sessions, found := i.liveAnonymousSession(r, entry)
 	if !found {
-		if !entry.superseded || r.PathValue("rendition") != "" {
+		if r.Method != http.MethodGet || !entry.superseded || r.PathValue("rendition") != "" {
 			return false
 		}
 		if entry, access, sessions, found = i.reopenAnonymous(r, peer, key); !found {
 			return false
 		}
-	}
-	r = r.WithContext(context.WithValue(r.Context(), verifiedDeviceKey{}, entry.device))
-	i.anon.touch(peer, key, entry.seq)
-	viewer := entry.viewer
-	if _, ok := i.authorizePlaybackItem(r, &viewer, key); !ok {
-		http.NotFound(w, r)
-		return true
 	}
 	versionScope, err := i.versionScope(r, &viewer)
 	if err != nil {
@@ -538,6 +551,10 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 		u.Path = mediaPath
 		u.RawPath = ""
 		req.URL = &u
+		// A file transfer can outlast the entire queue lookup window.
+		if i.anon != nil && r.Method == http.MethodGet && (directFilePath(mediaPath) || strings.HasSuffix(mediaPath, "/stream.mp4")) {
+			i.anon.noteRead(i.peerAddr(r), sessionID)
+		}
 		i.serveSessionMedia(w, req)
 	}
 	if resource := hlsRenditionResource(r); resource != "" {
