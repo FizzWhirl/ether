@@ -140,6 +140,14 @@ UPDATE livetv_dvr_totals SET count=count-1,bytes=bytes-OLD.size_bytes WHERE user
 UPDATE livetv_dvr_rule_usage SET count=count-1 WHERE rule_id=OLD.rule_id;`
 	store.Register(component, 13, "")
 	store.RegisterDialect(component, 13, store.Postgres, "CREATE OR REPLACE "+pgRecordingChange(pgSubtract))
+	// Advertise the clock check for older finished recordings with gaps.
+	clockProjection := func(gaps string) string {
+		return `INSERT INTO livetv_dvr_projection(id,data,deleted)
+SELECT id,data,0 FROM livetv_dvr_recordings WHERE status IN ('completed','partial') AND ` + gaps + `>0
+ON CONFLICT(id) DO NOTHING;`
+	}
+	store.Register(component, 14, clockProjection("json_extract(data,'$.gaps')"))
+	store.RegisterDialect(component, 14, store.Postgres, clockProjection("(data::jsonb->>'gaps')::bigint"))
 	// A backup may come from before that, or from the middle of it.
 	store.RegisterRestore(recordingRequeue, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
