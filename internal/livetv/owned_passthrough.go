@@ -276,7 +276,6 @@ type passthroughProducer struct {
 	releaseSlot  func()
 	inputKey     string
 	inputAccount string
-	heldInput    atomic.Pointer[recordingInput]
 
 	rounds int // failover rounds since the last progress
 
@@ -414,7 +413,6 @@ func (p *passthroughProducer) open(ctx context.Context, src StreamSource, raw st
 	p.s.loginServed(lease, source)
 	p.login, p.releaseSlot = lease, release
 	p.inputKey, p.inputAccount = key, source
-	p.heldInput.Store(&recordingInput{ref: providerInputRef{source, key}, login: lease})
 	accepted = true
 	if lease != nil {
 		// The next resolution starts with the original stream coordinates.
@@ -530,7 +528,6 @@ func (p *passthroughProducer) servingProvider() *providerChange {
 }
 
 func (p *passthroughProducer) releaseInput() {
-	p.heldInput.Store(nil)
 	p.s.releaseLogin(p.login)
 	p.login = nil
 	if p.releaseSlot != nil {

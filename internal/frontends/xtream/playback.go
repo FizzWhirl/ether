@@ -46,7 +46,8 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 	}
 	// One broker device per peer and item permits multi-view and reuses ranges.
 	kind, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-	sum := sha256.Sum256([]byte(l.device.ID + "/" + ip.String() + "/" + kind + "/" + id))
+	login := l.device.ID
+	sum := sha256.Sum256([]byte(login + "/" + ip.String() + "/" + kind + "/" + id))
 	l.device.ID += "-" + hex.EncodeToString(sum[:12])
 	ctx := frontend.WithClientIP(r.Context(), ip)
 	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: l.viewer, Device: caps.DeviceInfo{Protocol: "xtream", ClientID: l.device.ID, Product: l.device.Product, VideoCodecs: []string{"h264", "hevc", "mpeg2video", "av1", "vp9"}, AudioCodecs: []string{"aac", "ac3", "eac3", "dts", "truehd", "flac", "mp3", "opus"}, Containers: []string{"mkv", "mp4", "mpegts", "ts"}, MaxHeight: 4320, HDR10: true}, UserAgent: r.UserAgent()})
@@ -54,6 +55,7 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	profile.Client.App = login
 	if kind == "live" && ext == "ts" {
 		// Keep HEVC eligible for video copy on continuous MPEG-TS.
 		profile.Client.HLSContainers = []string{"mpegts"}

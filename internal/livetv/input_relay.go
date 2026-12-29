@@ -153,10 +153,13 @@ type inputGrant struct {
 	// original source entry, not the resolved URL); immutable.
 	histChannel string
 	histSrc     StreamSource
-	admitting   atomic.Bool  // cold admission tries another input after one refusal
-	paced       atomic.Bool  // initial provider tune-gap slot booked once per grant
-	reported    atomic.Bool  // the grant's session has been counted in history
-	handOver    atomic.Int64 // how far its reader runs ahead when it copies whole pieces (time.Duration); see relayProducer.handOver
+	admitting   atomic.Bool             // cold admission tries another input after one refusal
+	turn        atomic.Pointer[turnAsk] // the turn it was opened at (awaitTurn)
+	starting    atomic.Bool             // a viewer's start, which asks again after a refusal (askLineAgain)
+	lineBusy    atomic.Bool             // that viewer's own old stream has a line of this account, or it was refused before
+	paced       atomic.Bool             // initial provider tune-gap slot booked once per grant
+	reported    atomic.Bool             // the grant's session has been counted in history
+	handOver    atomic.Int64            // how far its reader runs ahead when it copies whole pieces (time.Duration); see relayProducer.handOver
 	service     *Service
 	direct      *directStreamState // shared reuse/re-resolve state for direct live streams
 
@@ -515,12 +518,17 @@ func (s *Service) paceNewSessionInput(ctx context.Context, g *inputGrant) (time.
 		g.paced.Store(true)
 		return 0, nil
 	}
+	if g.starting.Load() && g.turn.Load() == nil {
+		if err := r.taps.knownFull(g.source, time.Now()); err != nil {
+			return 0, err
+		}
+	}
 	wait, err := s.paceGrant(ctx, g)
 	now := time.Now()
-	if err == nil && !g.finite && r.taps.providerReleaseAt(source, limit, now).After(now) {
+	if err == nil && !g.finite && r.taps.providerReleaseAt(source, limit, now, g.starting.Load()).After(now) {
 		// Like the tune gap, an existing cooldown belongs to provider
 		// admission. Keep it outside the candidate's probe window.
-		err = r.taps.waitForProviderRelease(ctx, source, limit)
+		err = r.taps.waitForProviderRelease(ctx, source, limit, g.starting.Load())
 		wait += time.Since(now)
 	}
 	return wait, err
@@ -549,6 +557,9 @@ func (s *Service) paceGrant(ctx context.Context, g *inputGrant) (time.Duration, 
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	turn := g.turn.Load()
+	turn.waitsInLine(true)
+	defer turn.waitsInLine(false)
 	select {
 	case <-timer.C:
 		return wait, nil
@@ -1606,7 +1617,7 @@ func scopeInputRedirects(client *http.Client, origin string, headers http.Header
 // relayIOTimeout; the body is then bounded by the caller's idle reader.
 // Errors never carry the upstream URL to the caller's response.
 func (s *Service) relayFetch(ctx context.Context, cancel context.CancelFunc, g *inputGrant, raw string, in *http.Request) (*http.Response, error) {
-	return s.relayFetchAs(ctx, cancel, g, raw, in, false)
+	return s.relayFetchAs(g.opensStart(ctx), cancel, g, raw, in, false)
 }
 
 // relayFetchAs fetches one upstream object. segment marks a media segment
@@ -1716,7 +1727,7 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 	var limitRetries int
 	for attempt := 1; ; {
 		if account != "" {
-			if err := s.inputRelay.taps.waitForProviderRelease(ctx, account, limit); err != nil {
+			if err := s.inputRelay.taps.waitForProviderRelease(ctx, account, limit, isStart(ctx)); err != nil {
 				if limitRetries > 0 && ctx.Err() == nil {
 					return nil, last
 				}
@@ -1749,6 +1760,7 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 		// response-header timeout for the request that follows it.
 		var timedOut atomic.Bool
 		t := time.AfterFunc(budget(), func() { timedOut.Store(true); cancel() })
+		g.turn.Load().asks()
 		res, err := client.Do(req)
 		if err == nil {
 			err = policy.checkMedia(res)
@@ -1784,7 +1796,7 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 			return nil, err
 		}
 		if opening != "" && err == nil && res.StatusCode < 400 {
-			res.Body = &openingBody{ReadCloser: res.Body, door: door, key: opening, input: policy.openingAddress(raw), opened: time.Now()}
+			res.Body = &openingBody{ReadCloser: res.Body, door: door, key: opening, input: policy.openingAddress(raw), opened: time.Now(), turn: g.turn.Load()}
 		} else if opening != "" && err == nil {
 			door.failed(opening, providerResponseError(res.StatusCode))
 		}
@@ -1801,6 +1813,11 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 			last = Diagnose("upstream_headers", err)
 		} else {
 			last = providerResponseError(res.StatusCode)
+			if isStart(ctx) && account != "" && noPlace(last) {
+				if at, _ := s.inputRelay.taps.nextTurn(g.source, time.Now()); saysFull(last) || g.lineBusy.Load() || !at.IsZero() {
+					return nil, last // the line is what it needs, and the start sees to that
+				}
+			}
 			if res.StatusCode == 509 && account != "" {
 				s.inputRelay.taps.noteProviderRelease(account, true, time.Now())
 				if cached || limitRetries >= 2 {

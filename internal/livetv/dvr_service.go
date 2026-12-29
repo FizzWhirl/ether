@@ -243,6 +243,7 @@ func (d *dvrRuntime) startJob(ctx context.Context, id string) {
 				_ = release(context.WithoutCancel(ctx))
 			}
 		}
+		rec.asked()
 		d.mu.Lock()
 		delete(d.active, id)
 		d.mu.Unlock()
@@ -259,6 +260,7 @@ func (d *dvrRuntime) startJob(ctx context.Context, id string) {
 	rec.job, rec.lease, rec.end = job, lease, end
 	rec.userID = job.UserID
 	d.mu.Unlock()
+	rec.resumes(ctx)
 	now := d.s.o.Now()
 	switch {
 	case rec.stopRequested():

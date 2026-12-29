@@ -20,13 +20,14 @@ func (s *Service) withProviderCapacity(ctx context.Context, c Channel, src Strea
 		return err
 	}
 	account := providerSourceID(c, src)
+	s.endLeftOn(account, c.ID)
+	s.recorder.letRecordingAsk(ctx, account)
 	try := admit
 	admit = func(ctx context.Context) error {
 		return s.tryProviderAfterDVRWindow(ctx, account, try)
 	}
 	err := admit(ctx)
-	viewer := ctx.Value(deviceSwitchKey{}) != nil
-	for errors.Is(err, ErrProviderBusy) && ctx.Err() == nil && s.yieldPaused(providerSourceID(c, src), c.ID, viewer) {
+	for errors.Is(err, ErrProviderBusy) && account != "" && s.makeRoom(ctx, need{account: account, channel: c.ID}) {
 		err = admit(ctx)
 	}
 	if !errors.Is(err, ErrProviderBusy) {
@@ -42,21 +43,9 @@ func (s *Service) withProviderCapacity(ctx context.Context, c Channel, src Strea
 	if account != "" {
 		defer s.inputRelay.taps.preferViewer(account)()
 	}
-	tx, _ := ctx.Value(deviceSwitchKey{}).(*deviceSwitch)
-	if tx != nil && account != "" && tx.dropPrevious(ctx, account) {
-		err = admit(ctx)
-	}
-	if errors.Is(err, ErrProviderBusy) && ctx.Err() == nil && s.preemptIdleProvider(account, c.ID) {
-		err = admit(ctx)
-	}
 	until, several := ctx.Value(providerWaitKey{}).(time.Time)
 	if several && until.IsZero() {
 		return err
-	}
-	// No recording is stopped for a place that is just getting free.
-	if errors.Is(err, ErrProviderBusy) && account != "" && lookupErr == nil && tx != nil && !s.roomSoon(account) &&
-		tx.yieldRecording(ctx, viewerCapacity{account: account, entry: entry}) {
-		err = admit(ctx)
 	}
 	if errors.Is(err, ErrProviderBusy) && lookupErr == nil && entry.slotWait > 0 {
 		budget := entry.slotWait
@@ -121,17 +110,6 @@ func (s *Service) awaitFreeSource(ctx context.Context, c Channel, srcs []StreamS
 		}
 		of[i] = accounts[id]
 	}
-	if tx, _ := ctx.Value(deviceSwitchKey{}).(*deviceSwitch); tx != nil {
-		for i, a := range of {
-			// No recording is stopped for a place that is just getting free.
-			if a.id == "" || s.roomSoon(a.id) || !tx.yieldRecording(ctx, viewerCapacity{account: a.id, entry: a.entry}) {
-				continue
-			}
-			if err := admit(ctx, i); !errors.Is(err, busy) {
-				return i, err
-			}
-		}
-	}
 	if longest > 0 {
 		for _, a := range accounts {
 			if a.wait > 0 {
@@ -193,7 +171,9 @@ func (s *Service) runningFirst(ctx context.Context, c Channel, srcs []StreamSour
 		if tx != nil && tx.previous[id] {
 			continue
 		}
-		ss.mu.Lock()
+		if !ss.mu.TryLock() { // nobody waits for one start with every channel's lock in hand
+			continue
+		}
 		if ss.info.Channel.ID == c.ID && ss.ready && !ss.closed && ss.catchUp == nil {
 			running[ss.info.ActiveSourceID] = true
 		}

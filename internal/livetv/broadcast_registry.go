@@ -517,11 +517,16 @@ func (r *broadcastRegistry) yieldIdleForCapacity(ctx context.Context, except *br
 		r.yielding.Add(int32(len(idle)))
 	}
 	r.mu.Unlock()
-	reclaimed := len(idle) > 0
+	reclaimed := false
 	for _, b := range idle {
 		b.logger.Debug("broadcast synchronously yielded its encoder slot for capacity")
-		b.wg.Wait()
-		r.yielding.Add(-1)
+		ended := make(chan struct{})
+		go func() {
+			b.wg.Wait()
+			r.yielding.Add(-1)
+			close(ended)
+		}()
+		reclaimed = r.waitEnded(ctx, ended) || reclaimed
 	}
 	for _, b := range active {
 		if b.dropIdleRenditions() {
@@ -534,7 +539,7 @@ func (r *broadcastRegistry) yieldIdleForCapacity(ctx context.Context, except *br
 	if r.yielding.Load() <= 0 {
 		return false
 	}
-	deadline := time.NewTimer(2 * time.Second)
+	deadline := time.NewTimer(converterEnds)
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer deadline.Stop()
 	defer tick.Stop()
@@ -543,11 +548,27 @@ func (r *broadcastRegistry) yieldIdleForCapacity(ctx context.Context, except *br
 		case <-ctx.Done():
 			return false
 		case <-deadline.C:
-			return true
+			return false
 		case <-tick.C:
 		}
 	}
 	return true
+}
+
+// converterEnds is how long a start waits for a converter that was told to end. One that
+// hangs gives no place, and holds nobody up for longer.
+const converterEnds = 5 * time.Second
+
+func (r *broadcastRegistry) waitEnded(ctx context.Context, ended <-chan struct{}) bool {
+	timer := time.NewTimer(converterEnds)
+	defer timer.Stop()
+	select {
+	case <-ended:
+		return true
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return false
 }
 
 // A failed cold tune keeps no grace-period encoder running for an absent viewer.

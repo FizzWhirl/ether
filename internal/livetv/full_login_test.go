@@ -27,7 +27,7 @@ func TestFullSignInGivesWayToTheNext(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var mu sync.Mutex
-			busy, asked := false, map[string]int{}
+			busy, ended, asked := false, false, map[string]int{}
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				login := strings.Split(r.URL.Path, "/")[2]
 				mu.Lock()
@@ -41,6 +41,7 @@ func TestFullSignInGivesWayToTheNext(t *testing.T) {
 					w.WriteHeader(http.StatusForbidden)
 					return
 				}
+				defer func() { mu.Lock(); ended = ended || login == "first"; mu.Unlock() }()
 				w.Header().Set("Content-Type", "video/mp2t")
 				for r.Context().Err() == nil {
 					if _, err := w.Write(make([]byte, 188*50)); err != nil {
@@ -82,14 +83,26 @@ func TestFullSignInGivesWayToTheNext(t *testing.T) {
 			mu.Lock()
 			clear(asked)
 			mu.Unlock()
+			// Nothing has ended on the account for a while: it is simply full.
+			s.inputRelay.taps.mu.Lock()
+			for _, p := range s.inputRelay.taps.pace {
+				p.closedAt = time.Time{}
+			}
+			s.inputRelay.taps.mu.Unlock()
 			if _, err := s.Tune(t.Context(), &core.User{ID: 2}, "c2", caps); !errors.Is(err, tc.want) {
 				t.Errorf("second viewer: %v, want %v", err, tc.want)
 			}
 			mu.Lock()
 			defer mu.Unlock()
 			for login, n := range asked {
-				if plays := login == "a" && tc.want == nil; n > 1 && !plays {
-					t.Errorf("sign-in %s was asked %d times", login, n)
+				most := 1
+				if login == "first" && ended {
+					// Its converter here stops reading, so that the first viewer's stream
+					// ends. After a real end a full sign-in is asked again, as any line is.
+					most += len(askAfterClose)
+				}
+				if plays := login == "a" && tc.want == nil; n > most && !plays {
+					t.Errorf("sign-in %s was asked %d times, at most %d", login, n, most)
 				}
 			}
 			t.Logf("asked %v", asked)
@@ -185,7 +198,9 @@ func testFullSignInIsFree(t *testing.T, lag time.Duration) {
 	mu.Lock()
 	defer mu.Unlock()
 	t.Logf("%d presses, %d requests", presses, asked)
-	if asked > 2*presses {
+	// Behind a stream that has just ended a press asks up to three times (askAfterClose), so
+	// that nobody has to press again.
+	if asked > (1+len(askAfterClose))*presses {
 		t.Errorf("%d requests for %d presses", asked, presses)
 	}
 }

@@ -61,7 +61,11 @@ type DirectStream struct {
 
 type session struct {
 	piece                mediacheck.Play
-	velaLive             *core.VelaLivePlayback // immutable observations replaced under mu
+	recorder             *dvrRecorder                // the recording it is for
+	pressed              time.Time                   // when its viewer asked for it
+	place                atomic.Pointer[viewerPlace] // among its viewer's streams
+	promised             *deviceSwitch               // the press that will end it (lockLookAlike), guarded by Service.mu
+	velaLive             *core.VelaLivePlayback      // immutable observations replaced under mu
 	velaEventMu          sync.Mutex
 	velaReplaced         bool                         // a Go Live successor retained the public Vela ID
 	observedAudioEffects core.AudioEffects            // guarded by mu
@@ -93,10 +97,13 @@ type session struct {
 	consumed             bool
 	mediaStarted         bool
 	activeReads          atomic.Int32
+	signs                viewerSigns
 	pendingDeliveries    atomic.Int32
 	lastDeliveryStart    atomic.Int64
-	startupCancel        context.CancelFunc // immutable after publication; cancels I/O before locking
-	view                 core.PlaySession   // immutable monitoring snapshot, including pending tunes
+	heard                atomic.Pointer[time.Time] // when the app last asked for anything of this channel
+	from                 atomic.Pointer[string]    // the address it asked from, once it isn't that of the start
+	startupCancel        context.CancelFunc        // immutable after publication; cancels I/O before locking
+	view                 core.PlaySession          // immutable monitoring snapshot, including pending tunes
 	reserved             bool
 	ready                bool
 	readyAt              time.Time   // when the tune handed the session to its viewer
@@ -278,7 +285,10 @@ func (s *Service) startOwnedHLS(request context.Context, ss *session, req core.H
 	}
 	lifetime, cancel := context.WithCancel(base)
 	stop := context.AfterFunc(request, cancel)
-	hls, err := s.transcoder().StartHLS(lifetime, req)
+	hls, err := s.transcoder().StartHLS(recorderOf(request).withEncoder(lifetime), req)
+	if err == nil {
+		recorderOf(request).giveEncoder()
+	}
 	stop()
 	if errors.Is(err, context.Canceled) && request.Err() != nil {
 		err = request.Err()
@@ -437,6 +447,7 @@ func (ss *session) releaseClosedLocked(s *Service, expired, clientStopped bool) 
 	defer s.onChannelSessionClosed(ss.info.Channel.ID)
 	defer s.endPersonal(ss.info.Channel, ss.info.UserID)
 	ss.generation++
+	ss.recorder.interruptedLocked(ss)
 	broadcast := ss.broadcast
 	owned := ss.owned
 	dash := ss.dash
@@ -480,7 +491,7 @@ func (ss *session) releaseClosedLocked(s *Service, expired, clientStopped bool) 
 	}
 	if reserved {
 		if limiter, ok := s.o.Playback.(channelLimiter); ok {
-			limiter.EndChannel(ss.info.ID)
+			ss.endGroup(limiter)
 		}
 	}
 	age := now.Sub(stopInfo.StartedAt)
@@ -551,6 +562,9 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 			return
 		} else {
 			log.Info("live tune failed", append(attrs, Diagnose("tune", resultErr).LogAttrs()...)...)
+			if u != nil {
+				resultErr = s.recordingHolds(tunedCh, u.ID, resultErr)
+			}
 		}
 		if !admitted || u == nil || tunedCh.ID == "" ||
 			(!cancelled && tunedSess != nil && errors.Is(resultErr, core.ErrNotFound) && tunedSess.isClosed()) {
@@ -680,7 +694,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 		tunedCh = c
 		tunedProg = p
 	}
-	if err := switchTx.lockAdmission(ctx, u); err != nil {
+	if err := switchTx.lockAdmission(ctx, u, c); err != nil {
 		return SessionInfo{}, err
 	}
 	s.nextSubscription++
@@ -694,7 +708,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 			ActivityID: liveSessionID(), ClientSessionID: clientSessionID,
 			UserID: u.ID, Channel: c, Programme: p, StartedAt: s.o.Now(),
 		},
-		streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: s.o.Now(),
+		streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: s.o.Now(), recorder: recorderOf(ctx), pressed: switchTx.pressed,
 	}
 	base := s.serviceContext()
 	if base == nil {
@@ -716,7 +730,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 		ss.view.Info.Duration = p.End.Sub(p.Start)
 	}
 	tunedSess = ss
-	s.sessions[ss.info.ID] = ss
+	switchTx.insertLocked(ss)
 	s.noteWatchedLocked(c.ID)
 	if u != nil && u.ID > 0 {
 		s.noteViewerWatchedLocked(u.ID, c.ID)
@@ -734,7 +748,8 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	}()
 	s.notifySessionsChanged()
 	s.beginPersonal(c, u)
-	if limiter, ok := s.o.Playback.(channelLimiter); ok {
+	limiter, _ := s.o.Playback.(channelLimiter)
+	if limiter != nil {
 		if joined, ok := s.o.Playback.(interface {
 			JoinChannel(*core.User, core.ClientCaps, string, string) error
 		}); ok && useBroadcast {
@@ -742,8 +757,10 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 			if c.Personal != nil {
 				group += "-viewer-" + strconv.FormatInt(u.ID, 10)
 			}
-			ss.paused.reserve = func() error { return joined.JoinChannel(u, caps, ss.info.ID, group) }
-			err = switchTx.reserve(ctx, ss.paused.reserve)
+			ss.paused.reserve = func() error {
+				return ss.reservePlace(func(id string) error { return joined.JoinChannel(u, caps, id, group) })
+			}
+			err = switchTx.reserve(ctx, ss.takeShare(limiter))
 			if errors.Is(err, core.ErrStreamLimit) && s.broadcasts.yieldIdle(nil) {
 				deadline := time.NewTimer(2 * time.Second)
 				tick := time.NewTicker(25 * time.Millisecond)
@@ -757,7 +774,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 					case <-deadline.C:
 						break retryJoin
 					case <-tick.C:
-						err = joined.JoinChannel(u, caps, ss.info.ID, group)
+						err = ss.takeShare(limiter)()
 						if !errors.Is(err, core.ErrStreamLimit) {
 							break retryJoin
 						}
@@ -765,21 +782,15 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 				}
 			}
 		} else {
-			ss.paused.reserve = func() error { return limiter.BeginChannel(u, caps, ss.info.ID) }
-			err = switchTx.reserve(ctx, ss.paused.reserve)
+			ss.paused.reserve = func() error {
+				return ss.reservePlace(func(id string) error { return limiter.BeginChannel(u, caps, id) })
+			}
+			err = switchTx.reserve(ctx, ss.takeShare(limiter))
 		}
 		if err != nil {
 			s.stop(ss.info.ID, u, false)
 			return SessionInfo{}, err
 		}
-		ss.mu.Lock()
-		if ss.closed {
-			ss.mu.Unlock()
-			limiter.EndChannel(ss.info.ID)
-			return SessionInfo{}, core.ErrNotFound
-		}
-		ss.reserved = true
-		ss.mu.Unlock()
 	}
 
 	// Input and output startup perform their I/O without ss.mu;
@@ -790,7 +801,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	}
 	if useBroadcast {
 		var relaySeed *steadyLink
-		err = switchTx.retryEncoder(ctx, func() error {
+		err = s.startWithEncoder(ctx, func() error {
 			return s.startWhenOpen(ctx, ss, func() error { return s.startBroadcastWithRelaySeed(ctx, ss, &relaySeed) })
 		})
 		defer relaySeed.close(s)
@@ -799,7 +810,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 			// viewer reservation instead of a share of the channel output.
 			err = s.reserveDirectViewer(ctx, u, caps, ss)
 			if err == nil {
-				err = switchTx.retryEncoder(ctx, func() error {
+				err = s.startWithEncoder(ctx, func() error {
 					seed := relaySeed
 					relaySeed = nil
 					return s.startWhenOpen(ctx, ss, func() error {
@@ -815,7 +826,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 			return SessionInfo{}, s.wrapProviderConnectionCap(ctx, c.SourceID, err)
 		}
 	} else {
-		err = switchTx.retryEncoder(ctx, func() error {
+		err = s.startWithEncoder(ctx, func() error {
 			return s.startWhenOpen(ctx, ss, func() error { return s.startIPTVSession(ctx, ss, nil) })
 		})
 		if err != nil {
@@ -845,6 +856,9 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 		info.MediaInfo = ss.relayInfo
 	}
 	ss.mu.Unlock()
+	if err := switchTx.settle(ctx, ss.takeShare(limiter)); err != nil {
+		return SessionInfo{}, err
+	}
 	if err := switchTx.commit(ctx, ss, nil); err != nil {
 		return SessionInfo{}, err
 	}
@@ -988,7 +1002,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 	admitted = true
 	tunedCh = c
 
-	if err := switchTx.lockAdmission(ctx, u); err != nil {
+	if err := switchTx.lockAdmission(ctx, u, c); err != nil {
 		return SessionInfo{}, err
 	}
 	s.nextSubscription++
@@ -1005,7 +1019,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 			ActivityID: liveSessionID(), ClientSessionID: clientSessionID,
 			UserID: u.ID, Channel: c, StartedAt: s.o.Now(),
 		},
-		streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: s.o.Now(),
+		streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: s.o.Now(), pressed: switchTx.pressed,
 	}
 	ss.ctx, ss.cancel = context.WithCancel(base)
 	ss.direct = newDirectStreamState(ss.ctx, ds.URL, ds.Headers, ds.Resolve)
@@ -1022,7 +1036,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 		LiveChannel: &core.LiveChannel{ID: c.ID, Name: c.Name},
 	}
 	tunedSess = ss
-	s.sessions[ss.info.ID] = ss
+	switchTx.insertLocked(ss)
 	s.mu.Unlock()
 	ready := false
 	defer func() {
@@ -1032,20 +1046,15 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 	}()
 	s.notifySessionsChanged()
 
-	if limiter, ok := s.o.Playback.(channelLimiter); ok {
-		ss.paused.reserve = func() error { return limiter.BeginChannel(u, caps, ss.info.ID) }
-		if err := switchTx.reserve(ctx, ss.paused.reserve); err != nil {
+	limiter, _ := s.o.Playback.(channelLimiter)
+	if limiter != nil {
+		ss.paused.reserve = func() error {
+			return ss.reservePlace(func(id string) error { return limiter.BeginChannel(u, caps, id) })
+		}
+		if err := switchTx.reserve(ctx, ss.takeShare(limiter)); err != nil {
 			s.stop(ss.info.ID, u, false)
 			return SessionInfo{}, err
 		}
-		ss.mu.Lock()
-		if ss.closed {
-			ss.mu.Unlock()
-			limiter.EndChannel(ss.info.ID)
-			return SessionInfo{}, core.ErrNotFound
-		}
-		ss.reserved = true
-		ss.mu.Unlock()
 	}
 
 	err := s.startWhenOpen(ctx, ss, func() error { return s.startIPTVSession(ctx, ss, nil) })
@@ -1072,6 +1081,9 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 		info.MediaInfo = ss.relayInfo
 	}
 	ss.mu.Unlock()
+	if err := switchTx.settle(ctx, ss.takeShare(limiter)); err != nil {
+		return SessionInfo{}, err
+	}
 	if err := switchTx.commit(ctx, ss, nil); err != nil {
 		return SessionInfo{}, err
 	}
@@ -1189,6 +1201,10 @@ func (s *Service) beginDelivery(r *http.Request, id string, u *core.User, media 
 	if r.Method == http.MethodHead {
 		return ss, func() {}, nil
 	}
+	heard := s.clockNow()
+	ss.heard.Store(&heard)
+	ss.askedFrom(r.Context())
+	ss.signs.left.Store(0) // it reads on in pieces what it read in one
 	if playing && !media {
 		// Once there is a picture, a playlist keeps the place only until
 		// somebody else needs it (pausedPlace).
@@ -1197,7 +1213,11 @@ func (s *Service) beginDelivery(r *http.Request, id string, u *core.User, media 
 	}
 	ss.lastDeliveryStart.Store(s.clockNow().UnixNano())
 	ss.pendingDeliveries.Add(1)
-	return ss, func() { ss.pendingDeliveries.Add(-1) }, nil
+	return ss, func() {
+		heard := s.clockNow()
+		ss.heard.Store(&heard)
+		ss.pendingDeliveries.Add(-1)
+	}, nil
 }
 
 // Media consumption renews the lease and records playback evidence.
@@ -2066,6 +2086,11 @@ func isHandoverLiveSession(old *session, userID int64, caps core.ClientCaps, cal
 func (s *Service) activeStreamCountLocked(userID int64, incomingGroup, clientID string, playbackSessions []*core.PlaySession, handoverIDs map[string]bool) int {
 	count := 0
 	mvGroups := map[string]bool{}
+	seen := map[*viewerPlace]bool{}
+	for _, p := range s.recorder.recordingPlaces(userID) {
+		seen[p] = true
+		count++
+	}
 	for _, ss := range s.sessions {
 		if ss.info.UserID != userID || handoverIDs[ss.info.ID] || ss.paused.yielded.Load() {
 			continue
@@ -2079,6 +2104,13 @@ func (s *Service) activeStreamCountLocked(userID int64, incomingGroup, clientID 
 				count++
 			}
 			continue
+		}
+		// One that shares the place of a recording is counted with it.
+		if p := ss.placeOf(); ss.recorder != nil || p.guest.Load() == ss {
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
 		}
 		count++
 	}

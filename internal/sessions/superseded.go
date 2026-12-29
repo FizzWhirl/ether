@@ -18,6 +18,7 @@ import (
 func (b *Broker) rememberRetiredLocked(s *brokerSession) {
 	s.uploadReservation.Release()
 	b.releaseIndependentPlayer(s)
+	b.dropXtreamLeaseLocked(s)
 	now := b.deps.Now()
 	for id, r := range b.retired {
 		if !r.until.After(now) {

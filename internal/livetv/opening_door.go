@@ -241,6 +241,12 @@ func (d *openingDoor) full(channel, source string, since time.Time) bool {
 
 // noPlace reports an answer that can mean a login's places are taken. A missing
 // stream or a dead address is none: closing another input does not help it.
+// tooManyRequests is an answer that says nothing of the channel.
+func tooManyRequests(err error) bool {
+	var tune *TuneError
+	return errors.As(err, &tune) && tune.UpstreamStatus == http.StatusTooManyRequests
+}
+
 func noPlace(why error) bool {
 	if refusedInText(why) {
 		return true
@@ -304,6 +310,7 @@ type openingBody struct {
 	key    string
 	input  string // its address
 	opened time.Time
+	turn   *turnAsk // it ends once the answer is understood
 
 	mu    sync.Mutex
 	head  []byte    // what came first, until it is known what it is
@@ -353,12 +360,14 @@ func (b *openingBody) look() {
 			return
 		}
 		b.media = true
+		b.turn.done()
 	}
 }
 
 func (b *openingBody) plays() {
 	b.over = true
 	b.head = nil
+	b.turn.done()
 	b.door.plays(b.key)
 }
 

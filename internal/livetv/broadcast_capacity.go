@@ -57,9 +57,9 @@ func (s *Service) reclaimAbandonedBroadcastViewers(group string) bool {
 		// 45-second direct-play window as extra grace on the admission path.
 		idle := min(now.Sub(ss.last), now.Sub(ss.lastControl))
 		encodes := ss.broadcast != nil || ss.owned != nil && ss.owned.relay != nil && ss.paused.yielded.Load()
-		if !ss.closed && ss.ready && encodes && ss.activeReads.Load() == 0 &&
+		if ss.recorder == nil && !ss.closed && ss.ready && encodes && ss.activeReads.Load() == 0 &&
 			!ss.caps.Download && (group == "" || ss.caps.MultiviewGroup == group) &&
-			(idle >= core.PlayingEvidenceWindowDirect || ss.paused.yielded.Load()) && s.sessionLivenessLocked(ss, now).Expired {
+			(ss.signs.left.Load() != 0 || (idle >= core.PlayingEvidenceWindowDirect || ss.paused.yielded.Load()) && s.sessionLivenessLocked(ss, now).Expired) {
 			ss.closed = true
 			delete(s.sessions, id)
 			stale = append(stale, abandoned{ss, idle})

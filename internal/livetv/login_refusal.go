@@ -485,7 +485,9 @@ func (p *loginPool) resting(account, key string, now time.Time) bool {
 
 // refusalAnswer is what a viewer hears when every sign-in the tune could ask has
 // refused the stream: that the account has ended or is in use elsewhere when the
-// panel says so, and otherwise the provider's own answer.
+// panel says so, and otherwise the provider's own answer. Where nobody told how many
+// lines there are, a refusal beside a stream of ours can also be about this channel alone:
+// lineInUse knows the channel.
 func (s *Service) refusalAnswer(ctx context.Context, source string, refused []string, status int) error {
 	timer := time.NewTimer(refusalAnswerWait)
 	defer timer.Stop()
@@ -496,7 +498,7 @@ func (s *Service) refusalAnswer(ctx context.Context, source string, refused []st
 		p.mu.Lock()
 		asked, r := p.asked[key], p.refused[key]
 		p.mu.Unlock()
-		if time.Now().Before(r.full) {
+		if a := p.newest(key, nil); time.Now().Before(r.full) && (a != nil && a.MaxConnections > 0 || s.sourceConnectionLimit(ctx, source) > 0) {
 			return ErrProviderBusy
 		}
 		if asked != nil {
