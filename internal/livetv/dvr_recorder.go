@@ -71,6 +71,8 @@ type dvrRecorder struct {
 	captureUntil atomic.Int64
 	offline      atomic.Bool // a standalone capture has uncheckpointed bytes
 	retryRelease bool
+	buffer       dvrOutageBuffer
+	leaseSent    time.Time
 	piece        mediacheck.Play
 	waitFor      func(context.Context, time.Duration)
 
@@ -127,6 +129,7 @@ func (r *dvrRecorder) run(parent context.Context) {
 	r.mu.Unlock()
 	defer cancel()
 	defer r.d.releaseSpace(r.job.ID)
+	defer r.releaseBufferedPieces()
 	defer r.endPlaces()
 	s := r.d.s
 	bg := context.WithoutCancel(parent)
@@ -192,6 +195,7 @@ func (r *dvrRecorder) run(parent context.Context) {
 		r.cancelBeforeStart(bg)
 		return
 	}
+	r.leaseSent = s.o.Now()
 	rec, f, err := r.open(bg)
 	if err != nil {
 		if dvrDatabaseError(err) {
@@ -223,6 +227,11 @@ func (r *dvrRecorder) run(parent context.Context) {
 		prog.gaps++
 	}
 	writeErr := r.pull(ctx, user, f, &rec, &prog, log)
+	if writeErr == nil && !r.buffer.until.IsZero() {
+		writeErr = r.waitForDatabase(parent, func(ctx context.Context) error {
+			return r.saveOfflineProgress(ctx, user, f, &rec, prog)
+		})
+	}
 	// Shared-file writes were synchronous under the lease, so closing this
 	// descriptor after a takeover cannot flush stale data.
 	closeErr := f.Close()
@@ -232,6 +241,13 @@ func (r *dvrRecorder) run(parent context.Context) {
 	if errors.Is(writeErr, errDVRWriteInterrupted) {
 		log.Warn("dvr could not checkpoint the next piece", "error", writeErr)
 		return
+	}
+	if writeErr != nil && r.buffer.bytes != 0 {
+		prog = r.buffer.start
+	}
+	if errors.Is(writeErr, ErrDVRNotAllowed) {
+		prog.permissionWithdrawn()
+		writeErr = nil
 	}
 	if writeErr == nil {
 		writeErr = closeErr
@@ -593,9 +609,15 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 				defer cancel()
 			}
 		}
-		local := !s.clustered() && rec.Capture != nil
-		if r.offline.Load() && !now.Before(leaseAt) {
-			if err := r.saveOfflineProgress(bg, user, rec, *prog); err != nil {
+		held := rec.Capture != nil
+		if r.buffer.expired(now) {
+			return errDVRWriteInterrupted
+		}
+		if until := r.buffer.until; !until.IsZero() && until.Before(waitUntil) {
+			waitUntil = until
+		}
+		if r.databaseAway() && !now.Before(leaseAt) {
+			if err := r.saveOfflineProgress(bg, user, f, rec, *prog); err != nil {
 				if errors.Is(err, ErrDVRNotAllowed) {
 					prog.permissionWithdrawn()
 					return nil
@@ -608,8 +630,8 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 				leaseAt = now
 			}
 		}
-		if !r.offline.Load() && now.Sub(leaseAt) >= dvrLeaseFor/4 {
-			if err := r.recordDatabase(ctx, local, func(ctx context.Context) error { return s.DVRRecordAccess(ctx, user) }); err != nil {
+		if !r.databaseAway() && now.Sub(leaseAt) >= dvrLeaseFor/4 {
+			if err := r.recordDatabase(ctx, held, func(ctx context.Context) error { return s.DVRRecordAccess(ctx, user) }); err != nil {
 				if errors.Is(err, ErrDVRNotAllowed) {
 					prog.permissionWithdrawn()
 					return nil
@@ -618,15 +640,18 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 			}
 			// Checkpoint the size so storage limits see this recording.
 			written := prog.bytes - rec.SizeBytes
-			if err := r.recordDatabase(bg, local, func(ctx context.Context) error {
+			if err := r.recordDatabase(bg, held, func(ctx context.Context) error {
 				return r.checkpoint(ctx, rec, *prog)
 			}); err != nil {
 				log.Warn("dvr progress save failed", "error", err)
 				return err
 			}
 			leaseAt = now
+			if !r.databaseAway() {
+				r.leaseSent = now
+			}
 			var full bool
-			err := r.recordDatabase(bg, local, func(ctx context.Context) error {
+			err := r.recordDatabase(bg, held, func(ctx context.Context) error {
 				var err error
 				full, err = r.d.diskFull(ctx, r.job.ID, written)
 				return err
@@ -643,7 +668,7 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 		if sessionID == "" {
 			// A resumed job has no session until this attempt tunes again.
 			if r.job.Status == dvr.JobRecording {
-				if err := r.waitForTuner(bg, local); err != nil {
+				if err := r.waitForTuner(bg, held); err != nil {
 					return err
 				}
 			}
@@ -665,7 +690,7 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 					}
 					if errors.Is(err, core.ErrStreamLimit) || errors.Is(err, transcode.ErrTooManyTranscodes) {
 						prog.lastErr = "no tuner became available"
-						if err := r.waitForTuner(bg, local); err != nil {
+						if err := r.waitForTuner(bg, held); err != nil {
 							return err
 						}
 					}
@@ -682,7 +707,7 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 			id := info.ID
 			r.session.Store(&id)
 			r.job.Status, r.job.Reason = dvr.JobRecording, ""
-			if err := r.recordDatabase(bg, local, r.updateJob); err != nil {
+			if err := r.recordDatabase(bg, held, r.updateJob); err != nil {
 				log.Warn("dvr recording state update failed", "error", err)
 				return err
 			}
@@ -706,7 +731,7 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 				closeSession()
 				continue
 			}
-			r.wait(ctx, 2*time.Second, end)
+			r.wait(ctx, 2*time.Second, waitUntil)
 			continue
 		}
 		for _, seg := range pl.segments {
@@ -831,12 +856,12 @@ func retryDVRPostgresWrite(ctx context.Context, write func(retry bool) error) er
 	}
 }
 
-func (r *dvrRecorder) waitForTuner(ctx context.Context, local bool) error {
+func (r *dvrRecorder) waitForTuner(ctx context.Context, held bool) error {
 	if r.job.Status == dvr.JobConflict && r.job.Reason == waitingForTuner {
 		return nil
 	}
 	r.job.Status, r.job.Reason = dvr.JobConflict, waitingForTuner
-	if err := r.recordDatabase(ctx, local, r.updateJob); err != nil {
+	if err := r.recordDatabase(ctx, held, r.updateJob); err != nil {
 		r.d.s.logger().Warn("dvr tuner wait update failed", "dvrJob", r.job.ID, "error", err)
 		return err
 	}
@@ -1080,7 +1105,11 @@ func (w *dvrResponse) Write(p []byte) (int, error) {
 }
 
 func (r *dvrRecorder) call(ctx context.Context, id, path string, serve func(http.ResponseWriter, *http.Request)) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	timeout := 15 * time.Second
+	if until := r.buffer.until; !until.IsZero() {
+		timeout = min(timeout, until.Sub(r.d.s.o.Now()))
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://ether-dvr.invalid"+path, nil)
 	if err != nil {
@@ -1090,7 +1119,7 @@ func (r *dvrRecorder) call(ctx context.Context, id, path string, serve func(http
 	w := &dvrResponse{header: http.Header{}}
 	s := r.d.s
 	keeper := mediacheck.Keeper{
-		Down:  func() bool { return r.offline.Load() || s.o.Database.Down() },
+		Down:  func() bool { return r.databaseAway() || s.o.Database.Down() },
 		Alone: func() bool { return !s.clustered() }, Now: s.o.Now, Window: LoginPlaceFor,
 		Reach: s.o.DB.PingContext,
 	}
