@@ -3,6 +3,7 @@ package stats
 import (
 	"context"
 	"hash/maphash"
+	"regexp"
 	"slices"
 	"sort"
 	"sync"
@@ -27,9 +28,13 @@ type Dashboard struct {
 	deviceWrites       [64]sync.Mutex
 	registry           *deviceRegistry
 	nextDev            int64
+	numbersEnd         int64 // the first number a standalone server has not reserved
+	moreNumbers        int64 // where the next reserved ones begin, 0 while there are none
+	reserving          bool
 	unnumbered         bool // the local numbers are not reserved yet
 	byClient           map[string]*Device
 	byID               map[int64]*Device
+	seen               map[int64]int64 // when each was last heard of
 	accounts           map[int64]string
 	onDeviceRegistered atomic.Pointer[func(Device)]
 
@@ -136,6 +141,7 @@ func NewDashboard(opts DashboardOptions) *Dashboard {
 		nextDev:   1,
 		byClient:  map[string]*Device{},
 		byID:      map[int64]*Device{},
+		seen:      map[int64]int64{},
 		accounts:  map[int64]string{},
 		bandwidth: map[int]*bwTier{},
 		media:     map[int]*mediaTier{},
@@ -200,7 +206,7 @@ const maxDevices = 512
 // loadDevices reads the known players and, on a standalone server, reserves
 // the numbers for new ones.
 func (d *Dashboard) loadDevices(ctx context.Context) error {
-	devices, err := d.registry.load(ctx)
+	devices, seen, err := d.registry.load(ctx)
 	if err != nil {
 		return err
 	}
@@ -220,9 +226,10 @@ func (d *Dashboard) loadDevices(ctx context.Context) error {
 		}
 		d.byClient[device.ClientIdentifier] = &device
 		d.byID[device.ID] = &device
+		d.seen[device.ID] = seen[device.ID]
 	}
 	if local {
-		d.nextDev, d.unnumbered = next, false
+		d.nextDev, d.numbersEnd, d.unnumbered = next, next+maxDevices, false
 	}
 	return nil
 }
@@ -238,16 +245,12 @@ func (d *Dashboard) seeDevice(ctx context.Context, clientID, name, platform stri
 			dev.Platform = platform
 		}
 		snapshot := *dev
+		d.seen[dev.ID] = d.now().Unix()
 		d.devMu.Unlock()
 		if changed && d.registry != nil {
 			d.registry.update(snapshot)
 		}
 		return snapshot, false
-	}
-	if len(d.byID) >= maxDevices {
-		anon := *d.byID[1]
-		d.devMu.Unlock()
-		return anon, false
 	}
 	if d.registry != nil && d.registry.localWrites == nil {
 		d.devMu.Unlock()
@@ -257,25 +260,132 @@ func (d *Dashboard) seeDevice(ctx context.Context, clientID, name, platform stri
 		}
 		d.devMu.Lock()
 		defer d.devMu.Unlock()
-		if dev.ID == 1 || len(d.byID) >= maxDevices {
+		if dev.ID == 1 {
 			return *d.byID[1], false
 		}
+		d.roomLocked()
 		d.byClient[clientID] = &dev
 		d.byID[dev.ID] = &dev
+		d.seen[dev.ID] = d.now().Unix()
 		return dev, true
 	}
 	defer d.devMu.Unlock()
-	if d.unnumbered {
+	if d.unnumbered || !d.numberLocked() {
 		return Device{ClientIdentifier: clientID, Name: name, Platform: platform}, false
+	}
+	if !d.roomLocked() {
+		return *d.byID[1], false
 	}
 	dev := &Device{ID: d.nextDev, ClientIdentifier: clientID, Name: name, Platform: platform, CreatedAt: d.now().Unix()}
 	d.nextDev++
 	d.byClient[clientID] = dev
 	d.byID[dev.ID] = dev
+	d.seen[dev.ID] = dev.CreatedAt
 	if d.registry != nil {
 		d.registry.update(*dev)
 	}
 	return *dev, true
+}
+
+// roomLocked makes room for one more device: the one not seen for longest gives its place.
+// One that plays, or was seen in the last minute, keeps it. Caller holds devMu.
+func (d *Dashboard) roomLocked() bool {
+	for len(d.byID) >= maxDevices {
+		oldest := int64(0)
+		for id := range d.byID {
+			if id != 1 && (oldest == 0 || d.seen[id] < d.seen[oldest] || d.seen[id] == d.seen[oldest] && id < oldest) {
+				oldest = id
+			}
+		}
+		if oldest == 0 || d.now().Unix()-d.seen[oldest] < 60 {
+			return false
+		}
+		d.forgetLocked(d.byID[oldest])
+		if d.registry != nil && d.registry.localWrites != nil {
+			d.registry.update(Device{ID: oldest}) // out of the table too
+		}
+	}
+	return true
+}
+
+func (d *Dashboard) forgetLocked(dev *Device) {
+	delete(d.byClient, dev.ClientIdentifier)
+	delete(d.byID, dev.ID)
+	delete(d.seen, dev.ID)
+}
+
+// forget lets a client that another server took off the list be numbered anew.
+func (d *Dashboard) forget(clientID string) {
+	d.devMu.Lock()
+	defer d.devMu.Unlock()
+	if dev := d.byClient[clientID]; dev != nil && dev.ID != 1 {
+		d.forgetLocked(dev)
+	}
+}
+
+// touch notes that these clients play.
+func (d *Dashboard) touch(clients []string) {
+	d.devMu.Lock()
+	defer d.devMu.Unlock()
+	for _, client := range clients {
+		if dev := d.byClient[client]; dev != nil {
+			d.seen[dev.ID] = d.now().Unix()
+		}
+	}
+}
+
+// numberLocked reports whether a standalone server has a number for a new device. It
+// reserves more ahead of time, so nobody waits for the database. Caller holds devMu.
+func (d *Dashboard) numberLocked() bool {
+	if d.registry == nil || d.registry.localWrites == nil {
+		return true
+	}
+	if d.nextDev >= d.numbersEnd && d.moreNumbers != 0 {
+		d.nextDev, d.numbersEnd, d.moreNumbers = d.moreNumbers, d.moreNumbers+maxDevices, 0
+	}
+	if d.numbersEnd-d.nextDev <= maxDevices/2 && d.moreNumbers == 0 && !d.reserving {
+		d.registry.start()
+		select {
+		case d.registry.observed <- d.reserveMore:
+			d.reserving = true
+		default: // the next new device tries again
+		}
+	}
+	return d.nextDev < d.numbersEnd
+}
+
+func (d *Dashboard) reserveMore() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	next, err := d.registry.reserveLocalIDs(ctx)
+	d.devMu.Lock()
+	defer d.devMu.Unlock()
+	d.reserving = false
+	if err == nil {
+		d.moreNumbers = next
+	}
+}
+
+// oldPlayer is how an Xtream app's player was called for each channel and film up to
+// 0.4.3-beta.1. Each of them was a device of its own; now the sign-in is one.
+var oldPlayer = regexp.MustCompile(`^(?:6:xtream)?xtream-[0-9a-f]{32}-[0-9a-f]{24}$`)
+
+// dropOldPlayers takes them off the list. The history keeps them.
+func (d *Dashboard) dropOldPlayers(ctx context.Context) error {
+	if d.registry == nil {
+		return nil
+	}
+	if err := d.registry.dropOldPlayers(ctx); err != nil {
+		return err
+	}
+	d.devMu.Lock()
+	defer d.devMu.Unlock()
+	for client, dev := range d.byClient {
+		if oldPlayer.MatchString(client) {
+			d.forgetLocked(dev)
+		}
+	}
+	return nil
 }
 
 // Devices lists every device this process has seen, id order.

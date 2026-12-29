@@ -828,7 +828,13 @@ func (s *Service) record(ctx context.Context, r playSnapshot) error {
 				err = s.dash.registry.noteLocalPlay(ctx, registered, now.Unix(), p.ID, p.Client.Version)
 			}
 		} else {
-			_, err = s.db.ExecContext(ctx, `UPDATE stats_device_registry SET last_seen=?,latest_play_id=?,app_version=COALESCE(NULLIF(?,''),app_version) WHERE client_identifier=? AND last_seen<=?`, now.Unix(), p.ID, p.Client.Version, deviceID, now.Unix())
+			var res sql.Result
+			res, err = s.db.ExecContext(ctx, `UPDATE stats_device_registry SET last_seen=?,latest_play_id=?,app_version=COALESCE(NULLIF(?,''),app_version) WHERE client_identifier=? AND last_seen<=?`, now.Unix(), p.ID, p.Client.Version, deviceID, now.Unix())
+			if err == nil {
+				if n, _ := res.RowsAffected(); n == 0 {
+					s.dash.forget(deviceID)
+				}
+			}
 		}
 	}
 	return err
@@ -952,6 +958,11 @@ func (s *Service) Dashboard() *Dashboard { return s.dash }
 // Run samples active bandwidth and provider counters until cancellation.
 func (s *Service) Run(ctx context.Context) {
 	s.Sample(ctx)
+	drop, cancel := context.WithTimeout(ctx, statsSampleTimeout)
+	if err := s.dash.dropOldPlayers(drop); err != nil && ctx.Err() == nil {
+		s.opts.Logger.Warn("old players stay in the device list until the next start", "err", err)
+	}
+	cancel()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -970,7 +981,15 @@ const statsSampleTimeout = 15 * time.Second
 func (s *Service) Sample(ctx context.Context) {
 	s.vmu.Lock()
 	s.viewings.prune(s.opts.Now().UTC())
+	var playing []string
+	for _, v := range s.viewings.byKey {
+		if len(v.live) > 0 {
+			p := v.latest.p
+			playing = append(playing, cmp.Or(p.Client.App, p.Client.ClientID, p.ClientID))
+		}
+	}
 	s.vmu.Unlock()
+	s.dash.touch(playing)
 	databaseDown := s.opts.Availability.Down()
 	s.samplePlays(ctx, databaseDown)
 	if databaseDown {
