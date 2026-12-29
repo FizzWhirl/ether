@@ -1612,7 +1612,7 @@ func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget,
 					// and clients that only play fMP4 cannot consume MPEG-TS HLS.
 					dec := s.transcoder().Decide(*info, ss.caps, core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1})
 					needsFMP4 := broadcastUsesFMP4(ss.caps) && !strings.EqualFold(info.Container, "mp4") && !strings.EqualFold(info.Container, "fmp4")
-					if !dec.VideoCopy || !dec.AudioCopy || info.Video().Codec == "hevc" || needsFMP4 || ctx.Value(dvrTuneKey{}) != nil {
+					if !dec.VideoCopy || !dec.AudioCopy || info.Video().Codec == "hevc" || needsFMP4 || s.convertsTorn(ss, *info) || ctx.Value(dvrTuneKey{}) != nil {
 						startCtx, stopStart := armStartBudget(info)
 						defer stopStart()
 						return s.startIPTVRelay(startCtx, ss, *info)

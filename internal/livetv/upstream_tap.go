@@ -1123,6 +1123,9 @@ func (t *upstreamTap) readAs(ctx context.Context, rd *tapReader, off int64, p []
 		g = rd.g
 	}
 	if t.written-off > int64(len(t.ring)) {
+		if g != nil {
+			g.lapped.Add(1)
+		}
 		if t.ts != nil && g != nil && g.reserve > 0 {
 			off = t.keyAtDepthLocked(g.joinDepth())
 			if rd.pace != nil {
@@ -1140,6 +1143,7 @@ func (t *upstreamTap) readAs(ctx context.Context, rd *tapReader, off int64, p []
 		// same media again and again.
 		if key := t.keyAtDepthLocked(max(g.joinDepth(), 2*time.Second)); key > off {
 			off = key
+			g.lapped.Add(1)
 			if rd.pace != nil {
 				rd.pace.anchored = false
 			}
@@ -3038,6 +3042,9 @@ func (t *upstreamTap) healthForLocked(g *inputGrant, now time.Time, decision tap
 		h.EdgePTS = t.ts.maxPTS
 		h.copyCadence = t.ts.cadence()
 		h.torn = t.ts.torn
+	}
+	if g != nil {
+		h.lapped = g.lapped.Load()
 	}
 	h.Connected = liveSocket && !t.stalled
 	if !t.lastData.IsZero() {

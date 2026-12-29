@@ -162,8 +162,8 @@ func (s *Service) screenStyle(c Channel, offair bool) string {
 // Steady decode/re-encode pipeline instead of trying direct copy/remux first.
 // Standard IPTV channels copy or remux by default and only escalate to Steady
 // when the viewer cannot decode the source video, the owner opts in (force
-// transcode, rock-solid reserve, or station look), or a shared Steady broadcast
-// is already active. What went wrong in an earlier start says nothing here.
+// transcode, rock-solid reserve, or station look), a shared Steady broadcast
+// is already active, or the channel's source went wrong twice (see unsound_source.go).
 func (s *Service) preferSteadyAtTune(c Channel, key broadcastKey) bool {
 	if c.Kind != "iptv" {
 		return true
@@ -172,6 +172,10 @@ func (s *Service) preferSteadyAtTune(c Channel, key broadcastKey) bool {
 		return true
 	}
 	if s.broadcasts.running(key) != nil {
+		return true
+	}
+	if why := s.startsUnsound(c); why != "" {
+		s.o.Logger.Info("live channel starts converted", "channel", c.ID, "reason", why)
 		return true
 	}
 	return false
