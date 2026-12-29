@@ -97,6 +97,7 @@ type Conn struct {
 	// happens-before edge from the BODY start.
 	bodyStarted bool
 	broken      bool
+	lost        bool // the line or the server broke it, not we
 	inBody      bool
 	group       string
 	remoteIP    netip.Addr
@@ -440,6 +441,7 @@ func (c *Conn) beginInterrupt(ctx context.Context, timeout time.Duration, buffer
 					// before ctx itself noticed.
 					return context.DeadlineExceeded
 				}
+				c.lost = true
 			}
 			return err
 		}

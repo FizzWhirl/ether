@@ -177,6 +177,8 @@ type connLimit struct {
 	// refused at. 0 = it does not refuse.
 	asking, started int
 	lastRefusal     time.Time // see forgetOldRefusalsLocked
+	lateDialing     bool      // a late dial goes on by itself, nobody waits for it
+	leftAt          time.Time // when we last closed a working connection
 
 	closing         int           // sockets currently executing Close/Quit before TCP teardown completes
 	closeWake       chan struct{} // signalled when a socket closes or a handshake slot frees up
