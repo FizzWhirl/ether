@@ -386,6 +386,9 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 		}
 	}
 	f.retired = append(f.retired, retired...)
+	for _, p := range next {
+		p.alternative.Store(len(next) > 1)
+	}
 	for _, p := range created {
 		// A replacement starts with the ghosts of the pools on its account
 		// that came before it: the server may still count their closed
