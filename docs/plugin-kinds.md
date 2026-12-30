@@ -1968,6 +1968,32 @@ characters for inline copy. Separate paragraphs with a blank line. Use a
 `$t:setup_intro` or `$t:setup_closing` reference to resolve copy using the
 console's language and the plugin's English fallback.
 
+A step can offer another plugin that works with this one:
+
+```json
+{
+  "key": "companion",
+  "title": "Add the companion plugin",
+  "body": "It adds more places to look. It comes from its own page.",
+  "optional": true,
+  "plugin": {
+    "id": "community.example.companion",
+    "url": "https://example.com/companion.etherpkg"
+  }
+}
+```
+
+When the step opens, Ether fetches the plugin and shows what a manual install
+shows: its name, summary, trust warning and permissions, and the address it came
+from. **Install** (or the step's `actionLabel`) installs it, so nothing is
+installed until the owner has seen that. An address that holds a plugin with
+another id is refused. The step passes while the other plugin is installed and turned on, and
+that plugin's own setup steps then follow it in the same list. They keep their
+own settings, tests and permissions; only one level is shown, so a step of the
+added plugin that offers a third one does not add its steps. Such a step cannot
+be required, or combined with fields, a test, `waitFor`, an action, a grant, an
+app sign-in, pairing or a link.
+
 ## SDKs
 
 Same contract in all three, pinned by the shared fixtures in

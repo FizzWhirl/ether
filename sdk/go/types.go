@@ -766,6 +766,13 @@ type SetupStep struct {
 	Pairing       *SetupPairing     `json:"pairing,omitempty"`
 	Link          string            `json:"link,omitempty"`
 	LinkLabel     string            `json:"linkLabel,omitempty"`
+	Plugin        *SetupPlugin      `json:"plugin,omitempty"`
+}
+
+// SetupPlugin names another plugin a step offers to install.
+type SetupPlugin struct {
+	ID  string `json:"id"`
+	URL string `json:"url"` // HTTPS address of its package or manifest.
 }
 
 // SetupPairing selects an Ether adapter or two distinct plugin-issued routes.

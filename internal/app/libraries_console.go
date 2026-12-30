@@ -2539,6 +2539,8 @@ type setupStepDTO struct {
 	plugins.SetupStep
 	Status string `json:"status"`
 	Detail string `json:"detail,omitempty"`
+	// PluginName is set once the plugin this step offers is installed.
+	PluginName string `json:"pluginName,omitempty"`
 }
 
 func (c *librariesConsole) setupFor(ctx context.Context, pluginID, locale string) (map[string]any, error) {
@@ -2590,7 +2592,13 @@ func (c *librariesConsole) setupFor(ctx context.Context, pluginID, locale string
 				}
 				s.FieldHelp = help
 			}
-			steps = append(steps, setupStepDTO{SetupStep: s, Status: status, Detail: st.Detail})
+			step := setupStepDTO{SetupStep: s, Status: status, Detail: st.Detail}
+			if s.Plugin != nil {
+				if other, err := mgr.Get(ctx, s.Plugin.ID); err == nil {
+					step.PluginName = other.Name
+				}
+			}
+			steps = append(steps, step)
 			if s.Required && !s.Optional && status != plugins.SetupOK && status != plugins.SetupSkipped {
 				blockers = append(blockers, s.Key)
 			}

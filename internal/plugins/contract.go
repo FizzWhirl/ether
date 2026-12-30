@@ -1403,6 +1403,14 @@ type SetupMeta struct {
 	Steps   []SetupStep `json:"steps"`
 }
 
+// SetupPlugin names another plugin a setup step offers to install. The owner
+// reviews its permissions as usual, and the step passes while it is installed
+// and turned on.
+type SetupPlugin struct {
+	ID  string `json:"id"`
+	URL string `json:"url"` // HTTPS address of its package or manifest
+}
+
 // SetupStep is one setup wizard step. An empty Test means saving the
 // fields is the whole step; otherwise Ether posts the step's saved
 // field values to Test, conventionally /ether/v1/setup/<key>/test.
@@ -1428,6 +1436,7 @@ type SetupStep struct {
 	Pairing       *SetupPairing     `json:"pairing,omitempty"`
 	Link          string            `json:"link,omitempty"`
 	LinkLabel     string            `json:"linkLabel,omitempty"`
+	Plugin        *SetupPlugin      `json:"plugin,omitempty"`
 }
 
 // SetupPairing selects an Ether adapter or two distinct plugin-issued routes.

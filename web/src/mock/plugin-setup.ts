@@ -57,4 +57,11 @@ export const bookSetupSteps: SetupStepSpec[] = [
     test: "/ether/v1/setup/sources/test",
     optional: true,
   },
+  {
+    key: "companion",
+    title: "Add the book covers plugin",
+    body: "It finds covers for more books. It comes from its own page.",
+    plugin: { id: "community.example.covers", url: "https://example.com/covers.etherpkg" },
+    optional: true,
+  },
 ];

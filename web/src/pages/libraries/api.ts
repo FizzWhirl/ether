@@ -498,11 +498,14 @@ export interface SetupStepSpec {
   pairing?: { adapter: string } | { start: string; poll: string };
   link?: string;
   linkLabel?: string;
+  plugin?: { id: string; url: string };
 }
 
 export interface SetupStep extends SetupStepSpec {
   status: "pending" | "ok" | "failed" | "skipped";
   detail?: string;
+  /** Set once the plugin this step offers is installed. */
+  pluginName?: string;
 }
 
 export interface SetupCopy {

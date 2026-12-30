@@ -110,6 +110,13 @@ class AdapterSetupPairing(TypedDict):
     adapter: str
 
 
+class SetupPlugin(TypedDict):
+    """Another plugin a step offers to install."""
+
+    id: str
+    url: str  # HTTPS address of its package or manifest.
+
+
 class SetupStep(_SetupStepRequired, total=False):
     label: str
     hint: str
@@ -131,6 +138,7 @@ class SetupStep(_SetupStepRequired, total=False):
     pairing: Union[SetupPairing, AdapterSetupPairing]
     link: str
     linkLabel: str
+    plugin: SetupPlugin
 
 
 class _SetupMetaRequired(TypedDict):
