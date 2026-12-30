@@ -167,6 +167,8 @@ function SetupSteps({
   const savedStep = data.steps.findIndex((s) => s.key === initialStep);
   const [active, setActive] = useState(savedStep >= 0 ? savedStep : Math.max(firstOpen, 0));
   const [values, setValues] = useState<Record<string, unknown>>(data.settings);
+  // As last saved, with a secret, which the server never sends back.
+  const [stored, setStored] = useState<Record<string, unknown>>(data.settings);
   const conditionValues = { ...values };
   for (const [key, present] of Object.entries(data.integrationSettingPresence ?? {})) {
     conditionValues[key] = Object.hasOwn(values, key)
@@ -189,7 +191,17 @@ function SetupSteps({
   const [armed, setArmed] = useState<Record<string, boolean>>({});
   const [tokenSaved, setTokenSaved] = useState<Record<string, boolean>>({});
   const [foldersReady, setFoldersReady] = useState(false);
-  useEffect(() => setValues(data.settings), [data.settings]);
+  const lastStored = useRef(stored);
+  lastStored.current = stored;
+  // A test loads the settings again, so keep what was typed since the last save.
+  useEffect(() => {
+    const before = lastStored.current;
+    setValues((prev) => ({
+      ...data.settings,
+      ...Object.fromEntries(Object.entries(prev).filter(([key, v]) => v !== before[key])),
+    }));
+    setStored(data.settings);
+  }, [data.settings]);
   const step: SetupStep | undefined = data.steps[active];
   useEffect(() => {
     if (step?.key) updateURL.current?.(step.key);
@@ -227,6 +239,8 @@ function SetupSteps({
   const stepDetail = step ? (details[step.key] ?? step.detail) : "";
   const actionReply = step ? actionReplies[step.key] : undefined;
   const complete = !!step && (passed[step.key] ?? step.status === "ok");
+  // Continue doesn't save, so it isn't offered while a field differs from what is saved.
+  const changed = stepFields.some((key) => values[key] !== stored[key]);
   const pairingActive = "session" in pairing.state && !complete;
   const ready =
     !!step &&
@@ -271,12 +285,14 @@ function SetupSteps({
       ...picked,
     });
     setFieldErrors(saved.fieldErrors ?? {});
-    return !Object.keys(saved.fieldErrors ?? {}).length;
+    if (Object.keys(saved.fieldErrors ?? {}).length) return false;
+    setStored((prev) => ({ ...prev, ...picked }));
+    return true;
   }
 
   // Another page closes the wizard, so save the step's fields first.
   function leave(to: To) {
-    if (!stepFields.some((key) => values[key] !== data.settings[key])) {
+    if (!changed) {
       navigate(to);
       return;
     }
@@ -562,7 +578,7 @@ function SetupSteps({
                   {step.linkLabel || t("Open")}
                 </Button>
               ) : null}
-              {complete ? (
+              {complete && !changed ? (
                 <Button disabled={busy} onClick={continueStep}>
                   {step.continueLabel || t("Continue")}
                 </Button>

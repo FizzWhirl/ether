@@ -693,6 +693,40 @@ describe("Server › Plugins (WS10a)", () => {
     expect(saved).toHaveBeenLastCalledWith("region", { region: "CA" });
   });
 
+  it("offers Continue only while the step's fields are as saved", async () => {
+    customIntercept = (url) =>
+      url.pathname === "/ether/api/plugins-setup/example.setup"
+        ? Response.json({
+            pluginId: "example.setup",
+            settings: { region: "US" },
+            schema: { fields: [{ key: "region", kind: "text", label: "Region" }] },
+            blockers: [],
+            steps: [
+              {
+                key: "region",
+                label: "Region",
+                fields: ["region"],
+                test: "/ether/v1/setup/region",
+                status: "ok",
+              },
+              { key: "last", label: "Last" },
+            ],
+          })
+        : null;
+    render(
+      <MemoryRouter>
+        <SetupWizard pluginId="example.setup" initialStep="region" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    const region = await screen.findByDisplayValue("US");
+    expect(screen.getByRole("button", { name: "Continue" })).toBeVisible();
+    fireEvent.change(region, { target: { value: "CA" } });
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Save and test" })).toBeEnabled();
+    fireEvent.change(region, { target: { value: "US" } });
+    expect(screen.getByRole("button", { name: "Continue" })).toBeVisible();
+  });
+
   it("uses integration presence in Settings without including it in saved values", async () => {
     const saved = vi.fn();
     customIntercept = (url, init) => {
