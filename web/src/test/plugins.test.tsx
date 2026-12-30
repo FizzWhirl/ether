@@ -727,6 +727,86 @@ describe("Server › Plugins (WS10a)", () => {
     expect(screen.getByRole("button", { name: "Continue" })).toBeVisible();
   });
 
+  it("lets the owner approve an address saved in a setup step", async () => {
+    const id = "example.setup";
+    let waiting: string[] = [];
+    let granted: string[] = ["kept.example"];
+    const put = vi.fn();
+    const tested = vi.fn();
+    customIntercept = (url, init) => {
+      const method = init?.method ?? "GET";
+      if (url.pathname === `/ether/api/plugins-setup/${id}/settings`) {
+        return Response.json({ fieldErrors: null });
+      }
+      if (url.pathname.startsWith(`/ether/api/plugins-setup/${id}/`)) {
+        tested([...granted]);
+        waiting = granted.includes("new.example") ? [] : ["new.example"];
+        const ok = waiting.length === 0;
+        return Response.json({ ok, detail: ok ? "All reached" : "One can't be reached yet" });
+      }
+      if (url.pathname === `/ether/api/plugins/${id}/grants` && method === "PUT") {
+        const grants = JSON.parse(String(init?.body));
+        put(grants);
+        granted = grants.operatorHosts;
+        waiting = [];
+        return Response.json({});
+      }
+      if (url.pathname === `/ether/api/plugins/${id}`)
+        return Response.json({
+          id,
+          permissions: { grants: { folders: ["/media"], operatorHosts: granted } },
+          pendingOperatorHosts: waiting,
+        });
+      return url.pathname === `/ether/api/plugins-setup/${id}`
+        ? Response.json({
+            pluginId: id,
+            settings: { server: "" },
+            schema: { fields: [{ key: "server", kind: "text", label: "Address" }] },
+            blockers: [],
+            steps: [
+              {
+                key: "server",
+                label: "Server",
+                fields: ["server"],
+                test: "/ether/v1/setup/server",
+              },
+            ],
+          })
+        : null;
+    };
+    render(
+      <MemoryRouter>
+        <SetupWizard pluginId={id} onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    fireEvent.change(await screen.findByLabelText("Address"), {
+      target: { value: "https://new.example" },
+    });
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save and test" }));
+
+    expect(await screen.findByText("Needs approval to connect to new.example")).toBeVisible();
+    expect(await screen.findByText("One can't be reached yet")).toBeVisible();
+    expect(put).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("Address"), {
+      target: { value: "https://next.example" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+    // The test runs again by itself, and the other grants stay.
+    expect(await screen.findByText("All reached")).toBeVisible();
+    // What was typed before the press stays, and is not yet saved.
+    expect(screen.getByLabelText("Address")).toHaveValue("https://next.example");
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    expect(put).toHaveBeenCalledWith({
+      folders: ["/media"],
+      operatorHosts: ["kept.example", "new.example"],
+    });
+    expect(tested).toHaveBeenLastCalledWith(["kept.example", "new.example"]);
+    expect(screen.queryByText("Needs approval to connect to new.example")).toBeNull();
+  });
+
   it("uses integration presence in Settings without including it in saved values", async () => {
     const saved = vi.fn();
     customIntercept = (url, init) => {

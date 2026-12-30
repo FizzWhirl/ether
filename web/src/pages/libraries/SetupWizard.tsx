@@ -1,5 +1,5 @@
 import { Badge, Button, Select, toast } from "@braedonsaunders/appkit-ui";
-import { CheckCircle2, CircleAlert, CircleDashed, SkipForward } from "lucide-react";
+import { CheckCircle2, CircleAlert, CircleDashed, Globe, SkipForward } from "lucide-react";
 import { createContext, useContext, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
@@ -191,6 +191,7 @@ function SetupSteps({
   const [armed, setArmed] = useState<Record<string, boolean>>({});
   const [tokenSaved, setTokenSaved] = useState<Record<string, boolean>>({});
   const [foldersReady, setFoldersReady] = useState(false);
+  const [addressChecks, setAddressChecks] = useState(0);
   const lastStored = useRef(stored);
   lastStored.current = stored;
   // A test loads the settings again, so keep what was typed since the last save.
@@ -285,6 +286,7 @@ function SetupSteps({
       ...picked,
     });
     setFieldErrors(saved.fieldErrors ?? {});
+    setAddressChecks((n) => n + 1);
     if (Object.keys(saved.fieldErrors ?? {}).length) return false;
     setStored((prev) => ({ ...prev, ...picked }));
     return true;
@@ -305,6 +307,8 @@ function SetupSteps({
     if (!step) return;
     const result = await librariesApi.testSetupStep(data.pluginId, step.key, signal);
     if (signal?.aborted) return;
+    // The test itself can be refused an address.
+    setAddressChecks((n) => n + 1);
     setFieldErrors(result.fields ?? {});
     setDetails((prev) => ({
       ...prev,
@@ -445,6 +449,20 @@ function SetupSteps({
                 );
               })}
             </fieldset>
+          ) : null}
+          {stepFields.length && step.test ? (
+            <SetupAddresses
+              key={`${step.key}:address`}
+              plugin={data.pluginId}
+              checks={addressChecks}
+              disabled={busy}
+              onApprove={(approve) =>
+                run(async () => {
+                  await approve();
+                  await check();
+                })
+              }
+            />
           ) : null}
           {step.grant === "folders" ? (
             <SetupFolders key={step.key} plugin={data.pluginId} onReady={setFoldersReady} />
@@ -770,6 +788,59 @@ function SetupFolders({ plugin, onReady }: { plugin: string; onReady: (ready: bo
         </Button>
       ) : null}
     </fieldset>
+  );
+}
+
+/** The addresses the plugin may not reach until the owner approves them, such as one saved in this step. */
+function SetupAddresses({
+  plugin,
+  checks,
+  disabled,
+  onApprove,
+}: {
+  plugin: string;
+  checks: number;
+  disabled: boolean;
+  onApprove: (approve: () => Promise<void>) => Promise<void>;
+}) {
+  const endpoint = `/plugins/${encodeURIComponent(plugin)}`;
+  const load = (signal?: AbortSignal) => apiFetch<PluginDetail>(endpoint, { signal });
+  const detail = useAsync(load, [plugin, checks]);
+  const waiting = detail.data?.pendingOperatorHosts ?? [];
+
+  async function approve(host: string) {
+    const { grants } = (await load()).permissions;
+    const operatorHosts = [...new Set([...(grants.operatorHosts ?? []), host])];
+    await apiFetch(`${endpoint}/grants`, {
+      method: "PUT",
+      body: JSON.stringify({ ...grants, operatorHosts }),
+    });
+    await detail.reload();
+  }
+  if (detail.error) return <ErrorPanel error={detail.error} onRetry={() => void detail.reload()} />;
+  if (!waiting.length) return null;
+  return (
+    <ul className="space-y-1.5" aria-label={t("Addresses waiting for approval")}>
+      {waiting.map((host) => (
+        <li
+          key={host}
+          className="flex items-center gap-2 rounded-md border border-warning/40 bg-warning/5 px-2.5 py-1.5 text-sm"
+        >
+          <Globe size={14} className="shrink-0 text-warning" aria-hidden />
+          <span className="min-w-0 flex-1 break-words">
+            {t("Needs approval to connect to {host}", { host })}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={disabled}
+            onClick={() => void onApprove(() => approve(host))}
+          >
+            {t("Approve")}
+          </Button>
+        </li>
+      ))}
+    </ul>
   );
 }
 
