@@ -139,9 +139,17 @@ func validateSetup(e *EtherBlock, add func(string, string), label func(string, s
 			if !idRe.MatchString(s.Plugin.ID) {
 				add(base+".plugin.id", "must be the other plugin's id")
 			}
-			target, err := url.Parse(s.Plugin.URL)
-			if err != nil || target.Scheme != "https" || target.Host == "" || target.User != nil || len(s.Plugin.URL) > 1024 {
-				add(base+".plugin.url", "must be an HTTPS address without credentials")
+			if len([]rune(s.Plugin.Name)) > 60 || strings.ContainsAny(s.Plugin.Name, "\r\n") {
+				add(base+".plugin.name", "must be one line of 60 characters or fewer")
+			}
+			if s.Plugin.Summary != "" {
+				label(base+".plugin.summary", s.Plugin.Summary, 80)
+			}
+			if s.Plugin.Page != "" {
+				page, err := url.Parse(s.Plugin.Page)
+				if err != nil || page.Scheme != "https" || page.Hostname() == "" || page.User != nil || len(s.Plugin.Page) > 1024 {
+					add(base+".plugin.page", "must be an HTTPS address without credentials")
+				}
 			}
 			if s.Required || len(s.Fields) > 0 || s.Test != "" || s.WaitFor || s.Action != "" || s.Grant != "" || s.AppToken != "" || s.Pairing != nil || s.Link != "" {
 				add(base+".plugin", "cannot be required, or combined with fields, a test, waitFor, action, grant, appToken, pairing, or link")

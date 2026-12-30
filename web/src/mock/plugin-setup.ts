@@ -59,9 +59,9 @@ export const bookSetupSteps: SetupStepSpec[] = [
   },
   {
     key: "companion",
-    title: "Add the book covers plugin",
-    body: "It finds covers for more books. It comes from its own page.",
-    plugin: { id: "community.example.covers", url: "https://example.com/covers.etherpkg" },
+    title: "Add the subtitles plugin",
+    body: "It finds text to follow along with an audiobook.",
+    plugin: { id: "community.subdl.subtitles" },
     optional: true,
   },
 ];

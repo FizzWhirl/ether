@@ -1,5 +1,5 @@
 import { Badge, Button, Select, toast } from "@braedonsaunders/appkit-ui";
-import { CheckCircle2, CircleAlert, CircleDashed, SkipForward } from "lucide-react";
+import { CheckCircle2, CircleAlert, CircleDashed, SkipForward, ExternalLink } from "lucide-react";
 import {
   createContext,
   useCallback,
@@ -23,7 +23,7 @@ import { useLocale } from "../../i18n/react";
 import { apiFetch, errorMessage, getToken } from "../../lib/api";
 import { setPluginEnabled } from "../../lib/extend";
 import { useAsync, useInterval } from "../../lib/hooks";
-import { InstallReview, usePluginInstall } from "../plugins/InstallReview";
+import { InstallReview, PluginCard, usePluginInstall } from "../plugins/InstallReview";
 import { FolderGrantsPicker } from "../plugins/PermissionSheet";
 import { ActionJobs } from "../plugins/drawer/ActionJobs";
 import { loadPluginStaticOptions, usePluginOptions } from "../plugins/options";
@@ -492,10 +492,10 @@ function SetupSteps({
     });
 
   // A step that offers a plugin shows what it is and may do as soon as it opens.
-  const offered = step.pluginName ? undefined : step.plugin;
+  const marketplaceId = step.pluginName ? undefined : step.pluginOffer?.marketplaceId;
+  const offered = step.plugin && marketplaceId ? { id: step.plugin.id, marketplaceId } : undefined;
   const install = usePluginInstall({
-    url: offered?.url ?? "",
-    expectedId: offered?.id,
+    listed: offered,
     onInstalled: async (id) => {
       await reload();
       const { steps } = await librariesApi.setup(id, undefined, locale);
@@ -507,10 +507,20 @@ function SetupSteps({
   const reviewOffered = useRef(install);
   reviewOffered.current = install;
   useEffect(() => {
-    if (!offered?.url) return;
+    if (!offered?.id) return;
     reviewOffered.current.reset();
     void reviewOffered.current.review();
-  }, [offered?.url]);
+  }, [offered?.id]);
+  // Installed from its own page instead: look again when the owner comes back.
+  const unavailable = step.pluginName ? undefined : step.pluginOffer?.unavailable;
+  const reloadSetup = useRef(reload);
+  reloadSetup.current = reload;
+  useEffect(() => {
+    if (!unavailable) return;
+    const again = () => void reloadSetup.current();
+    window.addEventListener("focus", again);
+    return () => window.removeEventListener("focus", again);
+  }, [unavailable]);
 
   const continueStep = next ?? onClose;
   const skipButton = (
@@ -584,6 +594,8 @@ function SetupSteps({
                   ? t("Installed {name}", { name: step.pluginName })
                   : t("It's turned off.")}
               </p>
+            ) : unavailable ? (
+              <UnavailablePlugin plugin={step.plugin} offer={step.pluginOffer!} />
             ) : (
               <>
                 {install.preview ? (
@@ -597,9 +609,6 @@ function SetupSteps({
                     onRetry={install.preview ? undefined : () => void install.review()}
                   />
                 ) : null}
-                <p className="truncate font-mono text-xs text-fg-muted" title={step.plugin.url}>
-                  {step.plugin.url}
-                </p>
               </>
             )
           ) : null}
@@ -731,6 +740,11 @@ function SetupSteps({
                   {busy && install.busy ? t("Installing…") : step.actionLabel || t("Install")}
                 </Button>
               ) : null}
+              {unavailable ? (
+                <Button variant="outline" disabled={busy} onClick={() => void run(reload)}>
+                  {t("Check again")}
+                </Button>
+              ) : null}
               {step.plugin && step.pluginName && !complete ? (
                 <Button
                   disabled={busy}
@@ -776,6 +790,48 @@ function SetupSteps({
           )
         : null}
     </div>
+  );
+}
+
+/** A plugin a step names and the Marketplace can't install now: why, and its own page. */
+function UnavailablePlugin({
+  plugin,
+  offer,
+}: {
+  plugin: NonNullable<SetupStep["plugin"]>;
+  offer: NonNullable<SetupStep["pluginOffer"]>;
+}) {
+  const reason =
+    offer.unavailable === "off"
+      ? t("This server doesn't use the official marketplace.")
+      : offer.unavailable === "unreachable"
+        ? t("Could not reach the marketplace")
+        : offer.unavailable === "version"
+          ? t("This plugin needs Ether {version} or later. Update Ether and try again.", {
+              version: offer.minEther ?? "",
+            })
+          : t("The marketplace doesn't offer this plugin.");
+  return (
+    <PluginCard
+      name={plugin.name || plugin.id}
+      unverified={offer.unavailable === "unlisted"}
+      summary={plugin.summary}
+    >
+      <p role="status" className="text-xs text-fg-subtle">
+        {reason}
+      </p>
+      {plugin.page ? (
+        <a
+          href={plugin.page}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1 pt-1 text-sm font-medium text-primary hover:underline max-md:min-h-10"
+        >
+          {t("Get it from {host}", { host: new URL(plugin.page).hostname })}
+          <ExternalLink size={13} aria-hidden />
+        </a>
+      ) : null}
+    </PluginCard>
   );
 }
 

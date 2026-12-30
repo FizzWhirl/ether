@@ -695,10 +695,13 @@ describe("Server › Plugins (WS10a)", () => {
 
   it("installs a plugin a setup step offers and adds its steps to the setup", async () => {
     const offered = {
-      id: "community.example.companion",
-      url: "https://example.com/companion.etherpkg",
+      id: "community.subdl.subtitles",
+      name: "Companion",
+      summary: "Finds more places to look",
+      page: "https://example.com/companion",
     };
-    let found = "community.example.other";
+    const listed = { kind: "catalogue", id: offered.id, marketplaceId: "official" };
+    let pluginOffer: object = { unavailable: "unlisted" };
     let installed = false;
     let connected = false;
     const bodies: unknown[] = [];
@@ -707,10 +710,10 @@ describe("Server › Plugins (WS10a)", () => {
       switch (url.pathname) {
         case "/ether/api/plugins/install/preview": {
           bodies.push(JSON.parse(String(init?.body)));
-          const preview = await (await fakeServer.fetch(url.toString(), init)).json();
-          return Response.json({ ...preview, manifest: { ...preview.manifest, id: found } });
+          return null;
         }
         case "/ether/api/plugins/install":
+          bodies.push(JSON.parse(String(init?.body)));
           installed = true;
           return Response.json({ id: offered.id, name: "Companion" });
         case "/ether/api/plugins-setup/example.setup":
@@ -727,6 +730,7 @@ describe("Server › Plugins (WS10a)", () => {
                 plugin: offered,
                 status: installed ? "ok" : "pending",
                 pluginName: installed ? "Companion" : undefined,
+                pluginOffer: installed ? undefined : pluginOffer,
               },
               { key: "finish", title: "Finish up", optional: true, status: "pending" },
             ],
@@ -758,22 +762,41 @@ describe("Server › Plugins (WS10a)", () => {
         <SetupWizard pluginId="example.setup" onStep={onStep} onClose={() => {}} />
       </MemoryRouter>,
     );
-    // The address holds something else: nothing to install.
-    expect(await screen.findByText("This address has a different plugin.")).toBeVisible();
-    expect(screen.getByText(offered.url)).toBeVisible();
-    expect(screen.getByRole("button", { name: "Install" })).toBeDisabled();
+    // Nothing to install while the Marketplace can't offer it.
+    expect(await screen.findByText("The marketplace doesn't offer this plugin.")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Companion" })).toBeVisible();
+    expect(screen.getByText("Finds more places to look")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Get it from example.com" })).toHaveAttribute(
+      "href",
+      offered.page,
+    );
+    for (const [offer, reason] of [
+      [{ unavailable: "off" }, "This server doesn't use the official marketplace."],
+      [{ unavailable: "unreachable" }, "Could not reach the marketplace"],
+      [
+        { unavailable: "version", minEther: "9.0.0" },
+        "This plugin needs Ether 9.0.0 or later. Update Ether and try again.",
+      ],
+    ] as const) {
+      pluginOffer = offer;
+      fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+      expect(await screen.findByText(reason)).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
+    }
+    expect(bodies).toEqual([]);
 
-    // The right one shows what it is and may do, before anything is installed.
-    found = offered.id;
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    // Once it can, the step shows what the plugin is and may do before it is installed.
+    pluginOffer = { marketplaceId: "official" };
+    fireEvent(window, new Event("focus"));
     const sheet = await screen.findByTestId("permission-sheet");
     expect(within(sheet).getByRole("list", { name: "Requested permissions" })).toBeVisible();
     expect(screen.queryByText("Limits")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "More options" }));
     expect(screen.getByRole("switch", { name: "Shadow mode" })).toBeVisible();
     expect(installed).toBe(false);
-    expect(bodies).toEqual([{ url: offered.url }, { url: offered.url }]);
+    expect(bodies).toEqual([listed]);
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(bodies[1]).toMatchObject(listed));
 
     // Its steps join the list, after the one that added it.
     expect(await screen.findByRole("region", { name: "Connect the companion" })).toBeVisible();

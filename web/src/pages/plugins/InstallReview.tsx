@@ -1,6 +1,6 @@
 import { Badge, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle } from "lucide-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
 import { Disclosure } from "../../components/Disclosure";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -15,16 +15,16 @@ import { kindIcon, kindLabel, type InstallPreview, type PluginSummary } from "./
 export function usePluginInstall({
   url,
   lan = false,
+  listed,
   pkgFile,
-  expectedId,
   onInstalled,
 }: {
-  url: string;
+  url?: string;
   lan?: boolean;
+  /** A plugin in a marketplace, in place of `url`. */
+  listed?: { id: string; marketplaceId: string };
   /** A package from this computer, in place of `url`. */
   pkgFile?: { name: string; bytes: ArrayBuffer } | null;
-  /** Refuses any other plugin found at `url`. */
-  expectedId?: string;
   onInstalled: (pluginId: string) => void | Promise<void>;
 }) {
   const [preview, setPreview] = useState<InstallPreview | null>(null);
@@ -36,6 +36,8 @@ export function usePluginInstall({
   const [shadow, setShadow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
+
+  const source = listed ? { kind: "catalogue", ...listed } : { url, lan: lan || undefined };
 
   const reset = () => {
     setPreview(null);
@@ -63,14 +65,8 @@ export function usePluginInstall({
       } else {
         res = await apiFetch<InstallPreview>("/plugins/install/preview", {
           method: "POST",
-          body: JSON.stringify({
-            url,
-            lan: lan || undefined,
-          }),
+          body: JSON.stringify(source),
         });
-      }
-      if (expectedId && res.manifest.id !== expectedId) {
-        throw new Error(t("This address has a different plugin."));
       }
       setOperatorHosts([]);
       setPreview(res);
@@ -115,9 +111,8 @@ export function usePluginInstall({
         installed = await apiFetch<PluginSummary>("/plugins/install", {
           method: "POST",
           body: JSON.stringify({
+            ...source,
             reviewFingerprint: preview.reviewFingerprint,
-            url,
-            lan: lan || undefined,
             grants: {
               viewers: preview.needsViewers ? viewers : undefined,
               folders: preview.needsFolders ? folders : undefined,
@@ -176,6 +171,60 @@ export function usePluginInstall({
   };
 }
 
+/** A plugin's icon, name and summary, before it is installed. */
+export function PluginCard({
+  icon,
+  kind,
+  name,
+  badges,
+  unverified,
+  summary,
+  children,
+}: {
+  icon?: string;
+  kind?: Parameters<typeof kindIcon>[0];
+  name: string;
+  badges?: ReactNode;
+  unverified: boolean;
+  summary?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="flex items-start gap-3.5 rounded-xl border border-border bg-surface p-4">
+      {icon ? (
+        <Artwork
+          src={icon}
+          alt={name}
+          title=""
+          icon={kindIcon(kind, 18)}
+          className="size-10 shrink-0 rounded-lg bg-bg-subtle"
+          imgClassName="object-contain"
+        />
+      ) : (
+        <span
+          aria-hidden
+          className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
+        >
+          {kindIcon(kind, 20)}
+        </span>
+      )}
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-base font-semibold text-fg">{name}</h3>
+          {badges}
+          {unverified ? (
+            <Badge variant="warning">
+              <AlertTriangle size={12} aria-hidden /> {t("Unverified")}
+            </Badge>
+          ) : null}
+        </div>
+        {summary ? <p className="text-sm text-fg-muted">{summary}</p> : null}
+        {children}
+      </div>
+    </div>
+  );
+}
+
 /** What a fetched plugin is, and what it may do once installed. */
 export function InstallReview({
   install,
@@ -225,43 +274,25 @@ export function InstallReview({
   );
   return (
     <div className="space-y-5">
-      <div className="flex items-start gap-3.5 rounded-xl border border-border bg-surface p-4">
-        {previewIcon ? (
-          <Artwork
-            src={previewIcon}
-            alt={preview.manifest.name}
-            title=""
-            icon={kindIcon(kind, 18)}
-            className="size-10 shrink-0 rounded-lg bg-bg-subtle"
-            imgClassName="object-contain"
-          />
-        ) : (
-          <span
-            aria-hidden
-            className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
-          >
-            {kindIcon(kind, 20)}
-          </span>
-        )}
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-base font-semibold text-fg">{preview.manifest.name}</h3>
+      <PluginCard
+        icon={previewIcon}
+        kind={kind}
+        name={preview.manifest.name}
+        badges={
+          <>
             <Badge variant="secondary">{kindLabel(kind, preview.stremioOnly)}</Badge>
             <span className="font-mono text-xs text-fg-muted">v{preview.manifest.version}</span>
-            {!preview.verified ? (
-              <Badge variant="warning">
-                <AlertTriangle size={12} aria-hidden /> {t("Unverified")}
-              </Badge>
-            ) : null}
-          </div>
-          <p className="text-sm text-fg-muted">{summary}</p>
-          {preview.manifest.ether?.author?.name ? (
-            <p className="text-xs text-fg-subtle">
-              {t("By {author}", { author: preview.manifest.ether.author.name })}
-            </p>
-          ) : null}
-        </div>
-      </div>
+          </>
+        }
+        unverified={!preview.verified}
+        summary={summary}
+      >
+        {preview.manifest.ether?.author?.name ? (
+          <p className="text-xs text-fg-subtle">
+            {t("By {author}", { author: preview.manifest.ether.author.name })}
+          </p>
+        ) : null}
+      </PluginCard>
       {compact ? null : limits}
       <PermissionSheet
         permissions={preview.permissions}

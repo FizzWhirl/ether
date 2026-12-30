@@ -5,23 +5,26 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
 func TestValidateSetupPlugin(t *testing.T) {
 	const base = "ether.contributes.setup.steps[0].plugin"
-	const url = "https://example.com/companion.etherpkg"
 	for _, tc := range []struct {
 		name string
 		step SetupStep
 		want string
 	}{
-		{name: "valid", step: SetupStep{Optional: true, Plugin: &SetupPlugin{ID: "community.example.companion", URL: url}}},
-		{name: "id", step: SetupStep{Plugin: &SetupPlugin{ID: "Companion", URL: url}}, want: base + ".id"},
-		{name: "plain http", step: SetupStep{Plugin: &SetupPlugin{ID: "community.example.companion", URL: "http://example.com/a.etherpkg"}}, want: base + ".url"},
-		{name: "credentials", step: SetupStep{Plugin: &SetupPlugin{ID: "community.example.companion", URL: "https://a:b@example.com/a.etherpkg"}}, want: base + ".url"},
-		{name: "required", step: SetupStep{Required: true, Plugin: &SetupPlugin{ID: "community.example.companion", URL: url}}, want: base},
-		{name: "test", step: SetupStep{Test: "/ether/v1/setup/connect/test", Plugin: &SetupPlugin{ID: "community.example.companion", URL: url}}, want: base},
+		{name: "valid", step: SetupStep{Optional: true, Plugin: &SetupPlugin{ID: "community.example.companion"}}},
+		{name: "id", step: SetupStep{Plugin: &SetupPlugin{ID: "Companion"}}, want: base + ".id"},
+		{name: "described", step: SetupStep{Plugin: &SetupPlugin{ID: "community.example.companion", Name: "The Companion", Summary: "Finds more places to look", Page: "https://example.com/companion"}}},
+		{name: "long name", step: SetupStep{Plugin: &SetupPlugin{ID: "community.example.companion", Name: strings.Repeat("a", 61)}}, want: base + ".name"},
+		{name: "plain http page", step: SetupStep{Plugin: &SetupPlugin{ID: "community.example.companion", Page: "http://example.com/companion"}}, want: base + ".page"},
+		{name: "script page", step: SetupStep{Plugin: &SetupPlugin{ID: "community.example.companion", Page: "javascript:alert(1)"}}, want: base + ".page"},
+		{name: "page with credentials", step: SetupStep{Plugin: &SetupPlugin{ID: "community.example.companion", Page: "https://a:b@example.com/"}}, want: base + ".page"},
+		{name: "required", step: SetupStep{Required: true, Plugin: &SetupPlugin{ID: "community.example.companion"}}, want: base},
+		{name: "test", step: SetupStep{Test: "/ether/v1/setup/connect/test", Plugin: &SetupPlugin{ID: "community.example.companion"}}, want: base},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.step.Key, tc.step.Title = "connect", "Add a plugin"
@@ -42,7 +45,7 @@ func TestSetupPluginStepFollowsTheOtherPlugin(t *testing.T) {
 	man := contentManifest()
 	man.Ether.Contributes.Setup.Steps = append(man.Ether.Contributes.Setup.Steps, SetupStep{
 		Key: "companion", Title: "Add a plugin", Optional: true,
-		Plugin: &SetupPlugin{ID: "community.example.hello", URL: "https://example.com/hello.etherpkg"},
+		Plugin: &SetupPlugin{ID: "community.example.hello"},
 	})
 	install := func(raw []byte, files map[string][]byte) Record {
 		t.Helper()

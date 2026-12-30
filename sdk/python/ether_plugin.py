@@ -110,11 +110,17 @@ class AdapterSetupPairing(TypedDict):
     adapter: str
 
 
-class SetupPlugin(TypedDict):
-    """Another plugin a step offers to install."""
-
+class _SetupPluginRequired(TypedDict):
     id: str
-    url: str  # HTTPS address of its package or manifest.
+
+
+class SetupPlugin(_SetupPluginRequired, total=False):
+    """Another plugin a step offers to install, by its id in the official Marketplace."""
+
+    # Shown when the Marketplace can't offer it.
+    name: str
+    summary: str
+    page: str  # HTTPS address of a page to read.
 
 
 class SetupStep(_SetupStepRequired, total=False):

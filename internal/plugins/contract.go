@@ -1403,12 +1403,17 @@ type SetupMeta struct {
 	Steps   []SetupStep `json:"steps"`
 }
 
-// SetupPlugin names another plugin a setup step offers to install. The owner
-// reviews its permissions as usual, and the step passes while it is installed
-// and turned on.
+// SetupPlugin names another plugin a setup step offers to install, by its id
+// in the official Marketplace. The owner reviews its permissions as usual, and
+// the step passes while it is installed and turned on, wherever it came from.
+//
+// Name, Summary and Page describe a plugin the Marketplace can't offer: its
+// card then links to Page, which Ether never fetches or installs from.
 type SetupPlugin struct {
-	ID  string `json:"id"`
-	URL string `json:"url"` // HTTPS address of its package or manifest
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	Summary string `json:"summary,omitempty"`
+	Page    string `json:"page,omitempty"` // HTTPS address of a page to read
 }
 
 // SetupStep is one setup wizard step. An empty Test means saving the

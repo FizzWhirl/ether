@@ -769,10 +769,14 @@ type SetupStep struct {
 	Plugin        *SetupPlugin      `json:"plugin,omitempty"`
 }
 
-// SetupPlugin names another plugin a step offers to install.
+// SetupPlugin names another plugin a step offers to install, by its id in the
+// official Marketplace. Name, Summary and Page describe one the Marketplace
+// can't offer.
 type SetupPlugin struct {
-	ID  string `json:"id"`
-	URL string `json:"url"` // HTTPS address of its package or manifest.
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	Summary string `json:"summary,omitempty"`
+	Page    string `json:"page,omitempty"` // HTTPS address of a page to read.
 }
 
 // SetupPairing selects an Ether adapter or two distinct plugin-issued routes.
